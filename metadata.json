@@ -1,0 +1,6 @@
+{
+  "name": "Street Pursuit",
+  "description": "Prototipo 3D de carreras callejeras y física vehicular para móviles Android en orientación horizontal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
