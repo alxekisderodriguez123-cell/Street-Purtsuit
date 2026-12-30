@@ -29,6 +29,7 @@ export class GarageScene {
   private isDragging = false;
   private idleTimer = 0;
 
+  private readonly keyLight: THREE.DirectionalLight;
   private readonly disposables: Array<THREE.BufferGeometry | THREE.Material | THREE.Texture> = [];
   private readonly targetLook = new THREE.Vector3(0, 0.44, 0);
 
@@ -54,6 +55,7 @@ export class GarageScene {
     this.scene.add(hemi);
 
     const keyLight = new THREE.DirectionalLight(0xfff1dc, 1.85);
+    this.keyLight = keyLight;
     keyLight.position.set(5.8, 9.2, 6.5);
     if (!isSoftwareGl) {
       keyLight.castShadow = true;
@@ -369,6 +371,8 @@ export class GarageScene {
   }
 
   public dispose(): void {
+    this.keyLight.shadow.map?.dispose();
+    this.keyLight.shadow.map = null;
     this.pmremEnv.dispose();
     this.disposables.forEach((d) => d.dispose());
   }

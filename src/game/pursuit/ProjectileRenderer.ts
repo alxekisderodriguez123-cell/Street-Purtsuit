@@ -3,8 +3,6 @@ import { MAX_PROJECTILES, type ProjectileSystem } from './ProjectileSystem';
 
 const _dummy = new THREE.Object3D();
 const _dir = new THREE.Vector3();
-const _up = new THREE.Vector3(0, 1, 0);
-const _quat = new THREE.Quaternion();
 
 /**
  * Lightweight 1-draw-call InstancedMesh renderer for pooled police weapon tracer bolts.
@@ -40,8 +38,6 @@ export class ProjectileRenderer {
       const len = _dir.length();
       if (len > 0.01) {
         _dir.divideScalar(len);
-        _quat.setFromUnitVectors(new THREE.Vector3(0, 0, 1), _dir);
-        // Quick deterministic alignment without allocating temp vector
         _dummy.lookAt(slot.x + _dir.x, slot.y + _dir.y, slot.z + _dir.z);
       } else {
         _dummy.quaternion.identity();
@@ -52,9 +48,6 @@ export class ProjectileRenderer {
       activeCount += 1;
     }
 
-    // Silence unused _up/_quat reference by keeping clean minimal matrix update
-    void _up;
-    void _quat;
     this.mesh.count = activeCount;
     this.mesh.visible = activeCount > 0;
     if (activeCount > 0) {

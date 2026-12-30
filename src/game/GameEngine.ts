@@ -26,7 +26,12 @@ import { ProjectileRenderer } from './pursuit/ProjectileRenderer';
 import { buildDefaultRaceConfig } from './racing/RaceConfig';
 import { RaceManager } from './racing/RaceManager';
 import { GarageScene } from './rendering/GarageScene';
-import { createProceduralTextures, type ProceduralTextureSet } from './rendering/ProceduralTextures';
+import {
+  createProceduralTextures,
+  createVehicleTextures,
+  type ProceduralTextureSet,
+  type VehicleTextureSet,
+} from './rendering/ProceduralTextures';
 import { NightSkyDome, createNightCityEnvironment } from './rendering/SkyDome';
 import { TrafficMesh } from './rendering/TrafficMesh';
 import { VehicleEffects } from './rendering/VehicleEffects';
@@ -50,6 +55,7 @@ import { TrackLayout } from './world/TrackLayout';
 
 const FIXED_PHYSICS_DT = 1 / 120; // 120 Hz deterministic vehicle physics
 const MAX_FRAME_DT = 0.05;
+const MENU_FRAME_INTERVAL_MS = 1000 / 30; // ~30 FPS cadence for menu & garage turntable
 const HUD_PUBLISH_INTERVAL = 1 / 20; // 20 Hz React HUD snapshots (zero loop stalls)
 const MAX_DYNAMIC_STREET_LIGHTS = 8;
 const COOL_LAMP_COLOR = 0xeef3fa;
@@ -127,9 +133,7 @@ export class GameEngine {
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.PerspectiveCamera;
   private readonly chaseCamera: ChaseCamera;
-  private readonly textures: ProceduralTextureSet;
-  private readonly skyDome: NightSkyDome;
-  private readonly worldMesh: WorldMesh;
+  private readonly vehicleTextures: VehicleTextureSet;
   private readonly fleetMeshes = new Map<string, VehicleMesh>();
   private readonly activePoliceMeshes = new Map<string, { mesh: VehicleMesh; category: PoliceVehicleCategory }>();
   private readonly policeMeshFreePool = new Map<PoliceVehicleCategory, VehicleMesh[]>();
@@ -139,23 +143,30 @@ export class GameEngine {
   private readonly trafficMeshFreePool = new Map<TrafficCategory, TrafficMesh[]>();
   private readonly trafficSmokeAccum = new Map<string, number>();
   private readonly activeTrafficIdSet = new Set<string>();
+  private readonly staleIds: string[] = [];
   private readonly tmpMuzzleVec = new THREE.Vector3();
   private vehicleMesh: VehicleMesh;
-  private readonly vehicleEffects: VehicleEffects;
-  private readonly projectileRenderer: ProjectileRenderer;
   private readonly garageScene: GarageScene;
-  private readonly hemiLight: THREE.HemisphereLight;
-  private readonly keyLight: THREE.DirectionalLight;
-  private readonly rimLight: THREE.DirectionalLight;
-  private readonly heroFillLight: THREE.PointLight;
-  private readonly sirenGlowLight: THREE.PointLight;
+
+  // Lazily initialized gameplay world & post-processing (built on first 'environment' or 'race')
+  private worldInitialized = false;
+  private textures: ProceduralTextureSet | null = null;
+  private skyDome: NightSkyDome | null = null;
+  private worldMesh: WorldMesh | null = null;
+  private vehicleEffects: VehicleEffects | null = null;
+  private projectileRenderer: ProjectileRenderer | null = null;
+  private hemiLight: THREE.HemisphereLight | null = null;
+  private keyLight: THREE.DirectionalLight | null = null;
+  private rimLight: THREE.DirectionalLight | null = null;
+  private heroFillLight: THREE.PointLight | null = null;
+  private sirenGlowLight: THREE.PointLight | null = null;
   private readonly streetLightPool: THREE.PointLight[] = [];
-  private readonly pmremEnv: THREE.WebGLRenderTarget;
+  private pmremEnv: THREE.WebGLRenderTarget | null = null;
 
   // Post-processing pipeline (selective bloom on ALTA + peripheral speed blur on MEDIA/ALTA)
-  private readonly composer: EffectComposer;
-  private readonly bloomPass: UnrealBloomPass;
-  private readonly motionBlurPass: ShaderPass;
+  private composer: EffectComposer | null = null;
+  private bloomPass: UnrealBloomPass | null = null;
+  private motionBlurPass: ShaderPass | null = null;
   private useBloom = false;
   private useMotionBlur = false;
   private motionBlurStrength = 0;
@@ -171,11 +182,15 @@ export class GameEngine {
   private currentRoadSlope = 0;
   private frameId = 0;
   private isTimerFrame = false;
+  private loopScheduled = false;
+  private activeSync: WebGLSync | null = null;
+  private pausedByVisibility = false;
   private disposed = false;
   private contextLost = false;
 
   // Timing & run state
   private lastTimestamp = 0;
+  private lastMenuRenderTs = 0;
   private accumulator = 0;
   private hudTimer = 0;
   private totalTimeSec = 0;
@@ -193,12 +208,17 @@ export class GameEngine {
   private readonly handleContextLostBound = (e: Event) => {
     e.preventDefault();
     this.contextLost = true;
+    this.cancelScheduledFrame();
+    this.resetFrameTiming();
     this.callbacks.onContextLost?.(true);
   };
   private readonly handleContextRestoredBound = () => {
     this.contextLost = false;
+    this.resetFrameTiming();
     this.callbacks.onContextLost?.(false);
-    this.scheduleNextFrame();
+    if (!this.disposed && !this.pausedByVisibility && !document.hidden) {
+      this.scheduleNextFrame();
+    }
   };
 
   private readonly pickedLampIndices = new Int32Array(MAX_DYNAMIC_STREET_LIGHTS);
@@ -216,17 +236,38 @@ export class GameEngine {
   private audioInitialized = false;
 
   private readonly handleFirstGestureBound = () => {
+    if (this.screenMode !== 'race') return;
     if (this.audioInitialized && this.audioBus?.state === 'running') return;
     if (this.audioMuted) return;
     void this.unlockAudio();
   };
   private readonly handleVisibilityChangeBound = () => {
-    if (!this.audioBus) return;
+    if (this.disposed) return;
     if (document.hidden) {
-      void this.audioBus.suspend();
-    } else if (!this.audioMuted) {
-      void this.audioBus.resume();
+      this.pausedByVisibility = true;
+      this.cancelScheduledFrame();
+      this.accumulator = 0;
+      this.hudTimer = 0;
+      this.fpsAccum = 0;
+      this.fpsSamples = 0;
+      this.tireAudio?.silence();
+      this.windAudio?.silence();
+      this.sirenAudio?.silence();
+      if (this.audioBus) {
+        void this.audioBus.suspend();
+      }
+      return;
     }
+
+    this.pausedByVisibility = false;
+    this.resetFrameTiming();
+    if (this.audioInitialized && !this.audioMuted && this.screenMode === 'race' && this.audioBus) {
+      void this.audioBus.resume();
+      if (!this.physics.state.isOverturned) {
+        this.engineAudio?.start();
+      }
+    }
+    this.scheduleNextFrame();
   };
 
   constructor(container: HTMLElement, callbacks: GameEngineCallbacks) {
@@ -268,18 +309,12 @@ export class GameEngine {
     this.renderer.domElement.addEventListener('webglcontextlost', this.handleContextLostBound, false);
     this.renderer.domElement.addEventListener('webglcontextrestored', this.handleContextRestoredBound, false);
 
-    // 3. Vibrant Manhattan midnight atmosphere (dark blue sky + subtle urban horizon haze)
+    // 3. Lightweight gameplay scene & camera (city world, PMREM, post-processing load lazily on race/env)
     this.scene = new THREE.Scene();
     const fogColor = 0x0a1324;
     this.scene.background = new THREE.Color(fogColor);
     this.scene.fog = new THREE.FogExp2(fogColor, GRAPHICS_PRESETS[this.graphicsQuality].fogDensity);
 
-    // Coherent vibrant Manhattan midnight PMREM environment
-    this.pmremEnv = createNightCityEnvironment(this.renderer);
-    this.scene.environment = this.pmremEnv.texture;
-    this.scene.environmentIntensity = 0.88;
-
-    // 4. Camera
     const width = Math.max(1, container.clientWidth);
     const height = Math.max(1, container.clientHeight);
     this.camera = new THREE.PerspectiveCamera(
@@ -291,26 +326,86 @@ export class GameEngine {
     this.chaseCamera = new ChaseCamera();
     this.chaseCamera.reset(this.physics.state, this.camera);
 
-    // 5. Post-processing pipeline (restrained selective bloom so signs never clip white + peripheral blur)
+    // 4. Lightweight vehicle textures + ONLY the currently selected VehicleMesh for instant garage startup
+    const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
+    this.vehicleTextures = createVehicleTextures(maxAniso);
+    this.vehicleMesh = this.ensureFleetMesh(this.selectedVehicleId);
+    this.scene.add(this.vehicleMesh.skidMarks);
+    this.vehicleMesh.syncFromPhysics(this.physics.state, this.physics.config, 0, 0, 0);
+
+    // 5. Modern industrial 3D garage showroom sharing the exact same VehicleMesh
+    this.garageScene = new GarageScene(this.renderer, width / height, this.isSoftwareGl);
+
+    this.applyGraphicsQuality(this.graphicsQuality);
+    this.mountVehicleForMode(this.screenMode);
+    this.handleResize();
+
+    window.addEventListener('resize', this.handleResizeBound);
+    window.addEventListener('pointerdown', this.handleFirstGestureBound, { passive: true });
+    window.addEventListener('keydown', this.handleFirstGestureBound, { passive: true });
+    document.addEventListener('visibilitychange', this.handleVisibilityChangeBound);
+
+    this.pausedByVisibility = typeof document !== 'undefined' && document.hidden;
+    this.resetFrameTiming();
+    this.publishHud();
+    if (!this.pausedByVisibility) {
+      this.scheduleNextFrame();
+    }
+  }
+
+  private ensureFleetMesh(id: string): VehicleMesh {
+    const existing = this.fleetMeshes.get(id);
+    if (existing) return existing;
+    const spec = getVehicleSpec(id) ?? PLAYER_EXOTIC_SPEC;
+    const isSelected = spec.id === this.selectedVehicleId;
+    const mesh = new VehicleMesh(
+      spec.physics,
+      this.vehicleTextures,
+      GRAPHICS_PRESETS.high.maxSkidMarks,
+      spec.visual,
+      !isSelected
+    );
+    mesh.setBeamMode(this.headlightMode);
+    mesh.root.visible = false;
+    this.fleetMeshes.set(spec.id, mesh);
+    this.scene.add(mesh.root);
+    return mesh;
+  }
+
+  /**
+   * Lazily initializes the 6.49 km urban world, night PMREM environment, sky dome,
+   * dynamic lighting rig, particle/projectile pools, post-processing composer, and remaining fleet cars
+   * on the first transition into 'environment' or 'race'. Reuses the shared WebGLRenderer & VehicleTextures.
+   */
+  private ensureWorldInitialized(): void {
+    if (this.worldInitialized || this.disposed) return;
+    this.worldInitialized = true;
+
+    const width = Math.max(1, this.container.clientWidth);
+    const height = Math.max(1, this.container.clientHeight);
+    const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
+
+    this.pmremEnv = createNightCityEnvironment(this.renderer);
+    this.scene.environment = this.pmremEnv.texture;
+    this.scene.environmentIntensity = 0.88;
+
     this.composer = new EffectComposer(this.renderer);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
     this.bloomPass = new UnrealBloomPass(
       new THREE.Vector2(Math.max(1, Math.floor(width * 0.5)), Math.max(1, Math.floor(height * 0.5))),
-      0.20, // crisp controlled glow (zero white blowout)
-      0.36, // tight natural halo radius
-      0.98  // high threshold: LEDs/flames/strong highlights only
+      0.20,
+      0.36,
+      0.98
     );
     this.composer.addPass(this.bloomPass);
     this.motionBlurPass = new ShaderPass(RadialMotionBlurShader);
     this.composer.addPass(this.motionBlurPass);
     this.composer.addPass(new OutputPass());
 
-    // 6. Nighttime Sky Dome
     this.skyDome = new NightSkyDome();
-    this.skyDome.update(0, this.camera.position);
+    this.skyDome.update(this.totalTimeSec, this.camera.position);
     this.scene.add(this.skyDome.mesh);
 
-    // 7. Dynamic atmosphere lighting rig (tuned dynamically per selected environment preset)
     this.hemiLight = new THREE.HemisphereLight(0x527cb8, 0x1e222e, 0.62);
     this.scene.add(this.hemiLight);
 
@@ -332,16 +427,13 @@ export class GameEngine {
     this.rimLight.position.set(22, 14, -26);
     this.scene.add(this.rimLight);
 
-    // Improved overhead-rear neutral fill so ALL 4 vehicle colors (orange, crimson, obsidian, white/blue) stay vivid
     this.heroFillLight = new THREE.PointLight(0xfff4e4, 28, 16, 1.45);
     this.scene.add(this.heroFillLight);
 
-    // Single shared lightweight siren bounce light for nearest active police cruiser (medium/high only)
     this.sirenGlowLight = new THREE.PointLight(0xff2a4b, 0, 24, 1.75);
     this.sirenGlowLight.visible = false;
     this.scene.add(this.sirenGlowLight);
 
-    // Physically attenuated dual-temperature dynamic streetlight & tunnel sodium PointLight pool
     for (let i = 0; i < MAX_DYNAMIC_STREET_LIGHTS; i++) {
       const pl = new THREE.PointLight(COOL_LAMP_COLOR, 34, 52, 1.55);
       pl.visible = false;
@@ -349,32 +441,13 @@ export class GameEngine {
       this.streetLightPool.push(pl);
     }
 
-    // 8. Procedural textures, 6.49 km urban world & 4-vehicle reference fleet pool
-    const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
-    this.textures = createProceduralTextures(maxAniso);
-
+    this.textures = createProceduralTextures(maxAniso, this.vehicleTextures);
     this.worldMesh = new WorldMesh(this.track, this.textures, this.skyDome.moonDirection);
     this.scene.add(this.worldMesh.group);
 
     PLAYABLE_VEHICLES.forEach((spec) => {
-      const isDefaultPlayer = spec.id === this.selectedVehicleId;
-      const mesh = new VehicleMesh(
-        spec.physics,
-        this.textures,
-        isDefaultPlayer ? GRAPHICS_PRESETS.high.maxSkidMarks : 40,
-        spec.visual,
-        !isDefaultPlayer
-      );
-      mesh.setBeamMode(this.headlightMode);
-      mesh.root.visible = isDefaultPlayer;
-      this.fleetMeshes.set(spec.id, mesh);
-      this.scene.add(mesh.root);
-      if (isDefaultPlayer) {
-        this.scene.add(mesh.skidMarks);
-      }
+      this.ensureFleetMesh(spec.id);
     });
-    this.vehicleMesh = this.fleetMeshes.get(this.selectedVehicleId)!;
-    this.vehicleMesh.syncFromPhysics(this.physics.state, this.physics.config, 0, 0, 0);
 
     this.vehicleEffects = new VehicleEffects(
       this.textures,
@@ -387,25 +460,12 @@ export class GameEngine {
     this.projectileRenderer.mesh.visible = false;
     this.scene.add(this.projectileRenderer.mesh);
 
-    // 9. Modern industrial 3D garage showroom sharing the exact same VehicleMesh
-    this.garageScene = new GarageScene(this.renderer, width / height, this.isSoftwareGl);
-
     this.applyGraphicsQuality(this.graphicsQuality);
     this.updateMoonLightRig();
-    this.mountVehicleForMode(this.screenMode);
-    this.handleResize();
 
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.camera);
     }
-
-    window.addEventListener('resize', this.handleResizeBound);
-    window.addEventListener('pointerdown', this.handleFirstGestureBound, { passive: true });
-    window.addEventListener('keydown', this.handleFirstGestureBound, { passive: true });
-    document.addEventListener('visibilitychange', this.handleVisibilityChangeBound);
-    this.lastTimestamp = performance.now();
-    this.publishHud();
-    this.scheduleNextFrame();
   }
 
   private async unlockAudio(): Promise<void> {
@@ -427,13 +487,17 @@ export class GameEngine {
       }
     }
     if (!this.audioBus || !this.engineAudio) return;
-    await this.audioBus.resume();
-    this.windAudio?.start();
-    this.tireAudio?.start();
-    this.collisionAudio?.start();
-    this.sirenAudio?.start();
-    if (!this.audioMuted && !this.physics.state.isOverturned) {
-      this.engineAudio.start();
+    if (this.screenMode === 'race' && !this.pausedByVisibility && !document.hidden) {
+      await this.audioBus.resume();
+      this.windAudio?.start();
+      this.tireAudio?.start();
+      this.collisionAudio?.start();
+      this.sirenAudio?.start();
+      if (!this.audioMuted && !this.physics.state.isOverturned) {
+        this.engineAudio.start();
+      }
+    } else {
+      await this.audioBus.suspend();
     }
     this.publishHud();
   }
@@ -451,7 +515,7 @@ export class GameEngine {
     this.audioMuted = muted;
     if (this.audioBus) {
       this.audioBus.setMuted(muted);
-      if (!muted) {
+      if (!muted && this.screenMode === 'race' && !this.pausedByVisibility && !document.hidden) {
         void this.audioBus.resume();
         if (!this.physics.state.isOverturned) {
           this.engineAudio?.start();
@@ -517,17 +581,28 @@ export class GameEngine {
     const prevMode = this.screenMode;
     this.screenMode = mode;
 
+    if (mode === 'environment' || mode === 'race') {
+      this.ensureWorldInitialized();
+    }
     if (mode === 'garage' && prevMode !== 'garage') {
       this.garageScene.resetCamera();
     }
     if (mode === 'environment') {
       this.envPreviewAngle = 0.55;
-      this.vehicleEffects.clear();
+      this.vehicleEffects?.clear();
     }
+    this.resetFrameTiming();
+
     if (mode === 'race') {
       this.mountVehicleForMode('race');
       this.resetVehicle();
-      if (this.audioInitialized && !this.audioMuted && this.audioBus) {
+      if (
+        this.audioInitialized &&
+        !this.audioMuted &&
+        this.audioBus &&
+        !this.pausedByVisibility &&
+        !document.hidden
+      ) {
         void this.audioBus.resume();
         this.engineAudio?.start();
       }
@@ -547,19 +622,21 @@ export class GameEngine {
     if (difficulty) {
       this.difficulty = difficulty;
     }
-    if (!this.audioMuted) {
-      void this.unlockAudio();
-    }
     if (this.screenMode === 'race') {
       this.resetVehicle();
     } else {
       this.setScreenMode('race');
     }
+    if (!this.audioMuted && !this.pausedByVisibility && !document.hidden) {
+      void this.unlockAudio();
+    }
   }
 
   public setEnvironmentPreset(id: EnvironmentPresetId): void {
     this.environmentId = id;
-    this.applyEnvironmentPreset(id);
+    if (this.worldInitialized) {
+      this.applyEnvironmentPreset(id);
+    }
     this.publishHud();
   }
 
@@ -568,21 +645,21 @@ export class GameEngine {
     if (!spec || !spec.playable) return;
     if (this.selectedVehicleId === id) return;
     this.selectedVehicleId = id;
-    const nextMesh = this.fleetMeshes.get(id);
-    if (nextMesh) {
-      // Remove previous skidMarks & swap turntable showcase mesh
-      this.scene.remove(this.vehicleMesh.skidMarks);
-      this.vehicleMesh.root.visible = false;
-      this.vehicleMesh = nextMesh;
-      this.scene.add(this.vehicleMesh.skidMarks);
-      if (this.screenMode !== 'race') {
-        this.raceManager.setupRace(buildDefaultRaceConfig(this.selectedVehicleId, 3, this.difficulty));
-        this.physics = this.raceManager.player.physics;
-      }
-      this.mountVehicleForMode(this.screenMode);
-      this.vehicleMesh.setBeamMode(this.headlightMode);
+    const nextMesh = this.ensureFleetMesh(id);
+    // Remove previous skidMarks & swap turntable showcase mesh
+    this.scene.remove(this.vehicleMesh.skidMarks);
+    this.vehicleMesh.root.visible = false;
+    this.vehicleMesh = nextMesh;
+    this.scene.add(this.vehicleMesh.skidMarks);
+    if (this.screenMode !== 'race') {
+      this.raceManager.setupRace(buildDefaultRaceConfig(this.selectedVehicleId, 3, this.difficulty));
+      this.physics = this.raceManager.player.physics;
     }
-    this.applyEnvironmentPreset(this.environmentId);
+    this.mountVehicleForMode(this.screenMode);
+    this.vehicleMesh.setBeamMode(this.headlightMode);
+    if (this.worldInitialized) {
+      this.applyEnvironmentPreset(this.environmentId);
+    }
     this.publishHud();
   }
 
@@ -607,7 +684,7 @@ export class GameEngine {
     let mesh = freeList.pop();
     if (!mesh) {
       const spec = getPoliceSpecByCategory(category);
-      mesh = new VehicleMesh(spec.physics, this.textures, 20, spec.visual, true);
+      mesh = new VehicleMesh(spec.physics, this.vehicleTextures, 20, spec.visual, true);
       mesh.setHeadlightMode(false);
       mesh.skidMarks.visible = false;
       const env = getEnvironmentPreset(this.environmentId);
@@ -637,8 +714,12 @@ export class GameEngine {
   }
 
   private releaseAllPoliceMeshes(): void {
-    for (const unitId of Array.from(this.activePoliceMeshes.keys())) {
-      this.releasePoliceMesh(unitId);
+    this.staleIds.length = 0;
+    this.activePoliceMeshes.forEach((_entry, unitId) => {
+      this.staleIds.push(unitId);
+    });
+    for (let i = 0; i < this.staleIds.length; i++) {
+      this.releasePoliceMesh(this.staleIds[i]);
     }
   }
 
@@ -680,8 +761,12 @@ export class GameEngine {
   }
 
   private releaseAllTrafficMeshes(): void {
-    for (const unitId of Array.from(this.activeTrafficMeshes.keys())) {
-      this.releaseTrafficMesh(unitId);
+    this.staleIds.length = 0;
+    this.activeTrafficMeshes.forEach((_entry, unitId) => {
+      this.staleIds.push(unitId);
+    });
+    for (let i = 0; i < this.staleIds.length; i++) {
+      this.releaseTrafficMesh(this.staleIds[i]);
     }
   }
 
@@ -698,19 +783,19 @@ export class GameEngine {
     });
     this.releaseAllPoliceMeshes();
     this.releaseAllTrafficMeshes();
-    this.projectileRenderer.mesh.visible = false;
-    this.sirenGlowLight.visible = false;
+    if (this.projectileRenderer) this.projectileRenderer.mesh.visible = false;
+    if (this.sirenGlowLight) this.sirenGlowLight.visible = false;
 
     if (inGarage) {
       this.garageScene.turntable.add(this.vehicleMesh.root);
       this.vehicleMesh.root.visible = true;
       this.vehicleMesh.resetForShowcase(selectedSpec.physics);
       this.vehicleMesh.skidMarks.visible = false;
-      this.vehicleEffects.mesh.visible = false;
+      if (this.vehicleEffects) this.vehicleEffects.mesh.visible = false;
     } else if (mode === 'environment') {
       this.vehicleMesh.root.visible = true;
       this.vehicleMesh.skidMarks.visible = false;
-      this.vehicleEffects.mesh.visible = false;
+      if (this.vehicleEffects) this.vehicleEffects.mesh.visible = false;
       this.physics.reset(this.track.startPose.x, this.track.startPose.z, this.track.startPose.yaw);
       this.physics.state.y = this.track.startPose.y;
       this.currentRoadSlope = 0;
@@ -719,7 +804,7 @@ export class GameEngine {
       this.updateStreetLightPool();
     } else {
       this.vehicleMesh.skidMarks.visible = true;
-      this.vehicleEffects.mesh.visible = true;
+      if (this.vehicleEffects) this.vehicleEffects.mesh.visible = true;
 
       // Mount all 4 fleet racers
       this.raceManager.racers.forEach((r) => {
@@ -766,6 +851,9 @@ export class GameEngine {
   }
 
   private applyEnvironmentPreset(id: EnvironmentPresetId): void {
+    if (!this.worldInitialized || !this.skyDome || !this.worldMesh || !this.keyLight || !this.hemiLight || !this.rimLight || !this.heroFillLight || !this.bloomPass) {
+      return;
+    }
     const env = getEnvironmentPreset(id);
     const gfx = GRAPHICS_PRESETS[this.graphicsQuality];
 
@@ -896,6 +984,12 @@ export class GameEngine {
 
     const shadowsOn = !this.isSoftwareGl && preset.shadowsEnabled;
     this.renderer.shadowMap.enabled = shadowsOn;
+
+    if (!this.worldInitialized || !this.keyLight || !this.worldMesh || !this.vehicleEffects || !this.bloomPass || !this.motionBlurPass) {
+      this.handleResize();
+      return;
+    }
+
     this.keyLight.castShadow = shadowsOn;
     if (shadowsOn) {
       this.keyLight.shadow.mapSize.set(preset.shadowMapSize, preset.shadowMapSize);
@@ -932,6 +1026,7 @@ export class GameEngine {
   }
 
   private updateMoonLightRig(): void {
+    if (!this.skyDome || !this.keyLight || !this.heroFillLight) return;
     const md = this.skyDome.moonDirection;
     const sx = this.physics.state.x;
     const sy = this.physics.state.y;
@@ -950,6 +1045,7 @@ export class GameEngine {
   }
 
   private updateStreetLightPool(): void {
+    if (!this.worldMesh) return;
     const count = this.activeStreetLightCount;
     if (count <= 0) return;
 
@@ -1004,8 +1100,8 @@ export class GameEngine {
     this.track.resetSearchHint();
     this.releaseAllPoliceMeshes();
     this.releaseAllTrafficMeshes();
-    this.projectileRenderer.mesh.visible = false;
-    this.sirenGlowLight.visible = false;
+    if (this.projectileRenderer) this.projectileRenderer.mesh.visible = false;
+    if (this.sirenGlowLight) this.sirenGlowLight.visible = false;
 
     this.raceManager.setupRace(buildDefaultRaceConfig(this.selectedVehicleId, 3, this.difficulty));
     this.raceManager.startCountdown();
@@ -1013,7 +1109,7 @@ export class GameEngine {
 
     this.currentRoadSlope = 0;
     this.vehicleMesh.clearSkidMarks();
-    this.vehicleEffects.clear();
+    this.vehicleEffects?.clear();
     this.mountVehicleForMode(this.screenMode);
     this.chaseCamera.reset(this.physics.state, this.camera);
     this.updateMoonLightRig();
@@ -1022,7 +1118,7 @@ export class GameEngine {
     this.finished = false;
     this.finishTimeSec = null;
     this.topSpeedKmh = 0;
-    this.accumulator = 0;
+    this.resetFrameTiming();
     this.collisionAudio?.resetTracking(0);
     this.tireAudio?.silence();
     this.windAudio?.silence();
@@ -1042,17 +1138,79 @@ export class GameEngine {
     this.camera.updateProjectionMatrix();
     this.garageScene.setAspect(aspect);
     this.renderer.setSize(width, height, false);
-    this.composer.setSize(width, height);
-    this.bloomPass.resolution.set(Math.max(1, Math.floor(width * 0.5)), Math.max(1, Math.floor(height * 0.5)));
+    this.composer?.setSize(width, height);
+    this.bloomPass?.resolution.set(Math.max(1, Math.floor(width * 0.5)), Math.max(1, Math.floor(height * 0.5)));
+  }
+
+  private resetFrameTiming(): void {
+    this.lastTimestamp = performance.now();
+    this.lastMenuRenderTs = 0;
+    this.accumulator = 0;
+    this.hudTimer = 0;
+    this.fpsAccum = 0;
+    this.fpsSamples = 0;
+  }
+
+  private cancelScheduledFrame(): void {
+    if (this.loopScheduled || this.frameId !== 0) {
+      if (this.isTimerFrame) {
+        window.clearTimeout(this.frameId);
+      } else {
+        cancelAnimationFrame(this.frameId);
+      }
+      this.frameId = 0;
+      this.isTimerFrame = false;
+      this.loopScheduled = false;
+    }
+    if (this.activeSync) {
+      const gl = this.renderer.getContext() as WebGL2RenderingContext | null;
+      if (gl && typeof gl.deleteSync === 'function') {
+        try {
+          gl.deleteSync(this.activeSync);
+        } catch {
+          // Context may already be lost
+        }
+      }
+      this.activeSync = null;
+    }
+  }
+
+  private recordFpsSample(rawDt: number): void {
+    if (rawDt > 0.0005 && rawDt < 1.0) {
+      this.fpsAccum += 1 / rawDt;
+      this.fpsSamples += 1;
+      if (this.fpsSamples >= 12) {
+        this.currentFps = Math.round(this.fpsAccum / this.fpsSamples);
+        this.fpsAccum = 0;
+        this.fpsSamples = 0;
+      }
+    }
   }
 
   private scheduleNextFrame(): void {
-    if (this.disposed || this.contextLost) return;
+    if (
+      this.disposed ||
+      this.contextLost ||
+      this.pausedByVisibility ||
+      this.loopScheduled ||
+      (typeof document !== 'undefined' && document.hidden)
+    ) {
+      return;
+    }
+    this.loopScheduled = true;
     if (this.isSoftwareGl) {
-      this.afterDraw(() => this.tick(performance.now()));
+      this.afterDraw(() => {
+        this.loopScheduled = false;
+        this.frameId = 0;
+        this.tick(performance.now());
+      });
     } else {
       this.isTimerFrame = false;
-      this.frameId = requestAnimationFrame((now) => this.tick(now));
+      this.frameId = requestAnimationFrame((now) => {
+        this.loopScheduled = false;
+        this.frameId = 0;
+        this.tick(now);
+      });
     }
   }
 
@@ -1064,10 +1222,27 @@ export class GameEngine {
       return;
     }
     const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    this.activeSync = sync;
     gl.flush();
     const poll = () => {
-      if (this.disposed) {
-        if (sync) gl.deleteSync(sync);
+      if (
+        this.disposed ||
+        this.contextLost ||
+        this.pausedByVisibility ||
+        (typeof document !== 'undefined' && document.hidden)
+      ) {
+        if (this.activeSync === sync) {
+          this.activeSync = null;
+        }
+        if (sync) {
+          try {
+            gl.deleteSync(sync);
+          } catch {
+            // Safe cleanup
+          }
+        }
+        this.loopScheduled = false;
+        this.frameId = 0;
         return;
       }
       const state = sync ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl.SIGNALED;
@@ -1075,6 +1250,9 @@ export class GameEngine {
         this.isTimerFrame = true;
         this.frameId = window.setTimeout(poll, 5);
       } else {
+        if (this.activeSync === sync) {
+          this.activeSync = null;
+        }
         if (sync) gl.deleteSync(sync);
         this.isTimerFrame = true;
         this.frameId = window.setTimeout(cb, 80);
@@ -1085,30 +1263,54 @@ export class GameEngine {
   }
 
   private tick(now: number): void {
-    if (this.disposed || this.contextLost) return;
+    if (
+      this.disposed ||
+      this.contextLost ||
+      this.pausedByVisibility ||
+      (typeof document !== 'undefined' && document.hidden)
+    ) {
+      return;
+    }
+
+    // Mode-switched rendering: Garage / Main Menu share exact real car on turntable at ~30 FPS
+    if (this.screenMode === 'menu' || this.screenMode === 'garage') {
+      if (
+        !this.isSoftwareGl &&
+        this.lastMenuRenderTs > 0 &&
+        now - this.lastMenuRenderTs < MENU_FRAME_INTERVAL_MS - 1.5
+      ) {
+        this.scheduleNextFrame();
+        return;
+      }
+      const rawMenuDt =
+        this.lastMenuRenderTs > 0 ? Math.max(0, (now - this.lastMenuRenderTs) * 0.001) : 1 / 30;
+      this.lastMenuRenderTs = now;
+      this.lastTimestamp = now;
+      const menuDt = Math.min(rawMenuDt, MAX_FRAME_DT);
+      this.totalTimeSec += menuDt;
+      this.recordFpsSample(rawMenuDt);
+
+      this.garageScene.update(menuDt, true);
+      this.renderer.render(this.garageScene.scene, this.garageScene.camera);
+      this.scheduleNextFrame();
+      return;
+    }
 
     const rawDt = Math.max(0, (now - this.lastTimestamp) * 0.001);
     this.lastTimestamp = now;
     const dt = Math.min(rawDt, MAX_FRAME_DT);
     this.totalTimeSec += dt;
+    this.recordFpsSample(rawDt);
 
-    if (rawDt > 0.0005 && rawDt < 1.0) {
-      this.fpsAccum += 1 / rawDt;
-      this.fpsSamples += 1;
-      if (this.fpsSamples >= 12) {
-        this.currentFps = Math.round(this.fpsAccum / this.fpsSamples);
-        this.fpsAccum = 0;
-        this.fpsSamples = 0;
-      }
-    }
-
-    // Mode-switched rendering: Garage / Main Menu share exact real car on turntable
-    if (this.screenMode === 'menu' || this.screenMode === 'garage') {
-      this.garageScene.update(dt, true);
-      this.renderer.render(this.garageScene.scene, this.garageScene.camera);
-      this.scheduleNextFrame();
-      return;
-    }
+    // Ensure lazy world is ready before rendering environment preview or race
+    this.ensureWorldInitialized();
+    const worldMesh = this.worldMesh!;
+    const skyDome = this.skyDome!;
+    const vehicleEffects = this.vehicleEffects!;
+    const projectileRenderer = this.projectileRenderer!;
+    const composer = this.composer!;
+    const motionBlurPass = this.motionBlurPass!;
+    const sirenGlowLight = this.sirenGlowLight!;
 
     // Live Environment Preview on the actual 6.49 km track scene
     if (this.screenMode === 'environment') {
@@ -1125,10 +1327,10 @@ export class GameEngine {
       );
       this.camera.lookAt(sx, sy + 1.05, sz - 14);
       this.vehicleMesh.syncFromPhysics(this.physics.state, this.physics.config, dt, 0, 0);
-      this.worldMesh.update(this.totalTimeSec);
-      this.skyDome.update(this.totalTimeSec, this.camera.position);
+      worldMesh.update(this.totalTimeSec);
+      skyDome.update(this.totalTimeSec, this.camera.position);
       if (this.useBloom) {
-        this.composer.render();
+        composer.render();
       } else {
         this.renderer.render(this.scene, this.camera);
       }
@@ -1154,19 +1356,19 @@ export class GameEngine {
       // Drain immediate frame events so sub-stepped 120 Hz ticks never lose gunfire or explosion cues
       for (let s = 0; s < pursuit.frameShots.length; s++) {
         const shot = pursuit.frameShots[s];
-        this.vehicleEffects.emitBurst('spark', shot.originX, shot.originY, shot.originZ, 0, 0, 3, 0.55);
+        vehicleEffects.emitBurst('spark', shot.originX, shot.originY, shot.originZ, 0, 0, 3, 0.55);
         this.weaponAudio?.triggerGunshot(shot.distanceToPlayer);
       }
       for (let h = 0; h < pursuit.frameBulletHits.length; h++) {
         const hit = pursuit.frameBulletHits[h];
-        this.vehicleEffects.emitBurst('spark', hit.x, hit.y, hit.z, hit.normalX, hit.normalZ, 6, 0.85);
+        vehicleEffects.emitBurst('spark', hit.x, hit.y, hit.z, hit.normalX, hit.normalZ, 6, 0.85);
         if (hit.targetId === 'player') {
           this.weaponAudio?.triggerBulletHit();
         }
       }
       for (let e = 0; e < pursuit.frameUnitExplosions.length; e++) {
         const exp = pursuit.frameUnitExplosions[e];
-        this.vehicleEffects.emitExplosion(exp.x, exp.y, exp.z);
+        vehicleEffects.emitExplosion(exp.x, exp.y, exp.z);
         const dist = Math.hypot(
           exp.x - this.raceManager.player.physics.state.x,
           exp.z - this.raceManager.player.physics.state.z
@@ -1209,16 +1411,20 @@ export class GameEngine {
       );
     }
 
-    // 2. Reconcile & sync two-way TrafficMesh pool
+    // 2. Reconcile & sync two-way TrafficMesh pool (zero-GC stale ID scan)
     const trafficUnits = this.raceManager.traffic.units;
     this.activeTrafficIdSet.clear();
     for (let i = 0; i < trafficUnits.length; i++) {
       this.activeTrafficIdSet.add(trafficUnits[i].id);
     }
-    for (const activeId of Array.from(this.activeTrafficMeshes.keys())) {
+    this.staleIds.length = 0;
+    this.activeTrafficMeshes.forEach((_entry, activeId) => {
       if (!this.activeTrafficIdSet.has(activeId)) {
-        this.releaseTrafficMesh(activeId);
+        this.staleIds.push(activeId);
       }
+    });
+    for (let i = 0; i < this.staleIds.length; i++) {
+      this.releaseTrafficMesh(this.staleIds[i]);
     }
     for (let i = 0; i < trafficUnits.length; i++) {
       const t = trafficUnits[i];
@@ -1235,7 +1441,7 @@ export class GameEngine {
         const acc = (this.trafficSmokeAccum.get(t.id) ?? 0) + dt;
         if (acc >= 0.14) {
           this.trafficSmokeAccum.set(t.id, 0);
-          this.vehicleEffects.emitDamageSmoke(
+          vehicleEffects.emitDamageSmoke(
             t.physics.state.x,
             t.physics.state.y,
             t.physics.state.z,
@@ -1247,15 +1453,19 @@ export class GameEngine {
       }
     }
 
-    // 3. Reconcile & sync active Police units + siren audio/glow + projectiles
+    // 3. Reconcile & sync active Police units + siren audio/glow + projectiles (zero-GC stale ID scan)
     this.activePoliceIdSet.clear();
     for (let i = 0; i < pursuit.units.length; i++) {
       this.activePoliceIdSet.add(pursuit.units[i].id);
     }
-    for (const activeId of Array.from(this.activePoliceMeshes.keys())) {
+    this.staleIds.length = 0;
+    this.activePoliceMeshes.forEach((_entry, activeId) => {
       if (!this.activePoliceIdSet.has(activeId)) {
-        this.releasePoliceMesh(activeId);
+        this.staleIds.push(activeId);
       }
+    });
+    for (let i = 0; i < this.staleIds.length; i++) {
+      this.releasePoliceMesh(this.staleIds[i]);
     }
 
     let nearestDist = Infinity;
@@ -1303,7 +1513,7 @@ export class GameEngine {
         const acc = (this.policeSmokeAccum.get(u.id) ?? 0) + dt;
         if (acc >= 0.11) {
           this.policeSmokeAccum.set(u.id, 0);
-          this.vehicleEffects.emitDamageSmoke(
+          vehicleEffects.emitDamageSmoke(
             u.physics.state.x,
             u.physics.state.y,
             u.physics.state.z,
@@ -1326,7 +1536,7 @@ export class GameEngine {
     }
 
     if (pursuit.active) {
-      this.projectileRenderer.sync(pursuit.projectiles);
+      projectileRenderer.sync(pursuit.projectiles);
       this.sirenAudio?.update(
         dt,
         nearestDist < 220 && !this.physics.state.isDestroyed && !playerRacer.finished,
@@ -1336,16 +1546,16 @@ export class GameEngine {
       );
 
       if (this.graphicsQuality !== 'low' && !this.isSoftwareGl && nearestDist < 90) {
-        this.sirenGlowLight.visible = true;
-        this.sirenGlowLight.position.set(nearestX, nearestY + 2.05, nearestZ);
-        this.sirenGlowLight.color.setHex(pursuit.sirenPhase < 0.5 ? 0xff2a4b : 0x1d7bff);
-        this.sirenGlowLight.intensity = 15;
+        sirenGlowLight.visible = true;
+        sirenGlowLight.position.set(nearestX, nearestY + 2.05, nearestZ);
+        sirenGlowLight.color.setHex(pursuit.sirenPhase < 0.5 ? 0xff2a4b : 0x1d7bff);
+        sirenGlowLight.intensity = 15;
       } else {
-        this.sirenGlowLight.visible = false;
+        sirenGlowLight.visible = false;
       }
     } else {
-      this.projectileRenderer.mesh.visible = false;
-      this.sirenGlowLight.visible = false;
+      projectileRenderer.mesh.visible = false;
+      sirenGlowLight.visible = false;
       this.sirenAudio?.silence();
     }
 
@@ -1354,9 +1564,9 @@ export class GameEngine {
     this.updateMoonLightRig();
     this.updateStreetLightPool();
     this.chaseCamera.update(dt, this.physics.state, this.camera);
-    this.worldMesh.update(this.totalTimeSec);
-    this.skyDome.update(this.totalTimeSec, this.camera.position);
-    this.vehicleEffects.update(dt, this.physics.state, this.camera);
+    worldMesh.update(this.totalTimeSec);
+    skyDome.update(this.totalTimeSec, this.camera.position);
+    vehicleEffects.update(dt, this.physics.state, this.camera);
 
     // Update full procedural Web Audio driving soundscape strictly from real vehicle physics telemetry
     if (this.engineAudio && this.audioBus?.state === 'running') {
@@ -1427,12 +1637,12 @@ export class GameEngine {
       const speedNorm = THREE.MathUtils.clamp((absSpeedKmh - 70) / 180, 0, 1);
       const targetBlur = speedNorm * speedNorm * 0.016;
       this.motionBlurStrength = THREE.MathUtils.damp(this.motionBlurStrength, targetBlur, 7.5, dt);
-      this.motionBlurPass.uniforms.uStrength.value = this.motionBlurStrength;
+      motionBlurPass.uniforms.uStrength.value = this.motionBlurStrength;
     }
 
     // Use composer whenever selective bloom or peripheral motion blur is enabled
     if (this.useBloom || this.useMotionBlur) {
-      this.composer.render();
+      composer.render();
     } else {
       this.renderer.render(this.scene, this.camera);
     }
@@ -1532,12 +1742,10 @@ export class GameEngine {
   }
 
   public dispose(): void {
+    if (this.disposed) return;
     this.disposed = true;
-    if (this.isTimerFrame) {
-      window.clearTimeout(this.frameId);
-    } else {
-      cancelAnimationFrame(this.frameId);
-    }
+    this.cancelScheduledFrame();
+
     window.removeEventListener('resize', this.handleResizeBound);
     window.removeEventListener('pointerdown', this.handleFirstGestureBound);
     window.removeEventListener('keydown', this.handleFirstGestureBound);
@@ -1587,16 +1795,23 @@ export class GameEngine {
       this.scene.remove(m.skidMarks);
       m.dispose();
     });
+    this.fleetMeshes.clear();
+
     this.garageScene.dispose();
-    this.skyDome.dispose();
-    this.worldMesh.dispose();
-    this.vehicleEffects.dispose();
-    this.projectileRenderer.dispose();
-    this.textures.dispose();
-    this.pmremEnv.dispose();
-    this.bloomPass.dispose();
-    this.motionBlurPass.dispose();
-    this.composer.dispose();
+    if (this.keyLight) {
+      this.keyLight.shadow.map?.dispose();
+      this.keyLight.shadow.map = null;
+    }
+    this.skyDome?.dispose();
+    this.worldMesh?.dispose();
+    this.vehicleEffects?.dispose();
+    this.projectileRenderer?.dispose();
+    this.textures?.dispose();
+    this.vehicleTextures.dispose();
+    this.pmremEnv?.dispose();
+    this.bloomPass?.dispose();
+    this.motionBlurPass?.dispose();
+    this.composer?.dispose();
     this.renderer.dispose();
 
     if (this.renderer.domElement.parentNode === this.container) {

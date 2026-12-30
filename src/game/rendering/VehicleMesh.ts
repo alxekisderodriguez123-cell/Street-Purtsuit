@@ -7,7 +7,7 @@ import {
   buildToyotaPoliceInterceptorModel,
 } from './PoliceModels';
 import type { PoliceOfficerRig } from './PoliceOfficerRig';
-import type { ProceduralTextureSet } from './ProceduralTextures';
+import type { VehicleTextureSet } from './ProceduralTextures';
 import {
   buildObsidianHyperModel,
   buildRileyDpModel,
@@ -349,7 +349,7 @@ export class VehicleMesh {
 
   constructor(
     cfg: VehicleConfig,
-    textures: ProceduralTextureSet,
+    textures: VehicleTextureSet,
     maxSkidMarks = 240,
     visualConfig: VehicleVisualConfig = PLAYER_EXOTIC_VISUAL,
     isCpu = false

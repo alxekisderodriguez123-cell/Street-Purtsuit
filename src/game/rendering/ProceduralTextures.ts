@@ -6,7 +6,17 @@ export interface BuildingTextureSet {
   roughnessMap: THREE.CanvasTexture;
 }
 
-export interface ProceduralTextureSet {
+export interface VehicleTextureSet {
+  carbonMap: THREE.CanvasTexture;
+  tireSidewallMap: THREE.CanvasTexture;
+  brakeDiscMap: THREE.CanvasTexture;
+  contactShadowMap: THREE.CanvasTexture;
+  plateMap: THREE.CanvasTexture;
+  flameStreakMap: THREE.CanvasTexture;
+  dispose: () => void;
+}
+
+export interface ProceduralTextureSet extends VehicleTextureSet {
   roadMap: THREE.CanvasTexture;
   roadRoughnessMap: THREE.CanvasTexture;
   roadNormalMap: THREE.CanvasTexture;
@@ -17,19 +27,12 @@ export interface ProceduralTextureSet {
   buildings: [BuildingTextureSet, BuildingTextureSet, BuildingTextureSet];
   storefronts: THREE.CanvasTexture[];
   billboards: THREE.CanvasTexture[];
-  carbonMap: THREE.CanvasTexture;
-  tireSidewallMap: THREE.CanvasTexture;
-  brakeDiscMap: THREE.CanvasTexture;
-  contactShadowMap: THREE.CanvasTexture;
-  plateMap: THREE.CanvasTexture;
   startBannerMap: THREE.CanvasTexture;
   finishBannerMap: THREE.CanvasTexture;
   hazardMap: THREE.CanvasTexture;
   smokePuffMap: THREE.CanvasTexture;
-  flameStreakMap: THREE.CanvasTexture;
   lampPoolMap: THREE.CanvasTexture;
   chevronMap: THREE.CanvasTexture;
-  dispose: () => void;
 }
 
 function makeCanvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingContext2D] {
@@ -288,7 +291,143 @@ function buildBillboardTexture(
   return tex;
 }
 
-export function createProceduralTextures(maxAnisotropy: number): ProceduralTextureSet {
+/**
+ * Lightweight texture set required exclusively by VehicleMesh (carbon weave, tire tread,
+ * brake disc, contact shadow, license plate, exhaust flame). Safe to create eagerly for the garage.
+ */
+export function createVehicleTextures(maxAnisotropy: number): VehicleTextureSet {
+  const aniso = Math.min(8, Math.max(1, maxAnisotropy));
+
+  // Carbon fiber weave texture for vehicle aero parts
+  const [cfC, cfCtx] = makeCanvas(64, 64);
+  cfCtx.fillStyle = '#0e1116';
+  cfCtx.fillRect(0, 0, 64, 64);
+  for (let y = 0; y < 64; y += 8) {
+    for (let x = 0; x < 64; x += 8) {
+      const even = ((x + y) / 8) % 2 === 0;
+      cfCtx.fillStyle = even ? '#262b34' : '#161a21';
+      cfCtx.fillRect(x, y, 7, 3);
+      cfCtx.fillStyle = even ? '#161a21' : '#262b34';
+      cfCtx.fillRect(x, y + 4, 7, 3);
+    }
+  }
+  const carbonMap = new THREE.CanvasTexture(cfC);
+  carbonMap.wrapS = THREE.RepeatWrapping;
+  carbonMap.wrapT = THREE.RepeatWrapping;
+  carbonMap.repeat.set(8, 8);
+  carbonMap.colorSpace = THREE.SRGBColorSpace;
+  carbonMap.anisotropy = aniso;
+
+  // Tire tread & subtle sidewall text accent
+  const [trC, trCtx] = makeCanvas(128, 128);
+  trCtx.fillStyle = '#111317';
+  trCtx.fillRect(0, 0, 128, 128);
+  trCtx.fillStyle = '#1d2129';
+  for (let y = 0; y < 128; y += 16) {
+    trCtx.fillRect(10, y, 42, 6);
+    trCtx.fillRect(76, y + 8, 42, 6);
+  }
+  const tireSidewallMap = new THREE.CanvasTexture(trC);
+  tireSidewallMap.wrapS = THREE.RepeatWrapping;
+  tireSidewallMap.wrapT = THREE.RepeatWrapping;
+  tireSidewallMap.colorSpace = THREE.SRGBColorSpace;
+
+  // Cross-drilled brake disc texture
+  const [bdC, bdCtx] = makeCanvas(128, 128);
+  bdCtx.fillStyle = '#64748b';
+  bdCtx.fillRect(0, 0, 128, 128);
+  bdCtx.beginPath();
+  bdCtx.arc(64, 64, 58, 0, Math.PI * 2);
+  bdCtx.fillStyle = '#94a3b8';
+  bdCtx.fill();
+  bdCtx.beginPath();
+  bdCtx.arc(64, 64, 24, 0, Math.PI * 2);
+  bdCtx.fillStyle = '#1e293b';
+  bdCtx.fill();
+  bdCtx.fillStyle = '#0f172a';
+  for (let i = 0; i < 16; i++) {
+    const a = (i / 16) * Math.PI * 2;
+    bdCtx.beginPath();
+    bdCtx.arc(64 + Math.cos(a) * 40, 64 + Math.sin(a) * 40, 2.2, 0, Math.PI * 2);
+    bdCtx.arc(64 + Math.cos(a + 0.12) * 49, 64 + Math.sin(a + 0.12) * 49, 2.2, 0, Math.PI * 2);
+    bdCtx.fill();
+  }
+  const brakeDiscMap = new THREE.CanvasTexture(bdC);
+  brakeDiscMap.colorSpace = THREE.SRGBColorSpace;
+
+  // Soft radial contact shadow
+  const [csCanvas, csCtx] = makeCanvas(128, 256);
+  const csGrad = csCtx.createRadialGradient(64, 128, 12, 64, 128, 62);
+  csGrad.addColorStop(0, 'rgba(0, 0, 0, 0.90)');
+  csGrad.addColorStop(0.55, 'rgba(0, 0, 0, 0.48)');
+  csGrad.addColorStop(1, 'rgba(0, 0, 0, 0.0)');
+  csCtx.fillStyle = csGrad;
+  csCtx.save();
+  csCtx.translate(64, 128);
+  csCtx.scale(0.95, 1.9);
+  csCtx.beginPath();
+  csCtx.arc(0, 0, 62, 0, Math.PI * 2);
+  csCtx.fill();
+  csCtx.restore();
+  const contactShadowMap = new THREE.CanvasTexture(csCanvas);
+  contactShadowMap.colorSpace = THREE.SRGBColorSpace;
+
+  // License plate ("SP-001")
+  const [plCanvas, plCtx] = makeCanvas(256, 64);
+  plCtx.fillStyle = '#e2e8f0';
+  plCtx.fillRect(0, 0, 256, 64);
+  plCtx.fillStyle = '#0284c7';
+  plCtx.fillRect(0, 0, 256, 10);
+  plCtx.strokeStyle = '#0f172a';
+  plCtx.lineWidth = 5;
+  plCtx.strokeRect(2.5, 2.5, 251, 59);
+  plCtx.fillStyle = '#0f172a';
+  plCtx.font = 'bold 36px sans-serif';
+  plCtx.textAlign = 'center';
+  plCtx.textBaseline = 'middle';
+  plCtx.fillText('SP-001', 128, 37);
+  const plateMap = new THREE.CanvasTexture(plCanvas);
+  plateMap.colorSpace = THREE.SRGBColorSpace;
+  plateMap.anisotropy = aniso;
+
+  // Blue-white exhaust flame cone texture
+  const [flC, flCtx] = makeCanvas(64, 128);
+  const flG = flCtx.createLinearGradient(0, 0, 0, 128);
+  flG.addColorStop(0, 'rgba(255, 255, 255, 1.0)');
+  flG.addColorStop(0.28, 'rgba(125, 211, 252, 0.95)');
+  flG.addColorStop(0.65, 'rgba(37, 99, 235, 0.65)');
+  flG.addColorStop(1, 'rgba(37, 99, 235, 0.0)');
+  flCtx.fillStyle = flG;
+  flCtx.beginPath();
+  flCtx.moveTo(32, 0);
+  flCtx.quadraticCurveTo(60, 48, 32, 128);
+  flCtx.quadraticCurveTo(4, 48, 32, 0);
+  flCtx.fill();
+  const flameStreakMap = new THREE.CanvasTexture(flC);
+  flameStreakMap.colorSpace = THREE.SRGBColorSpace;
+
+  return {
+    carbonMap,
+    tireSidewallMap,
+    brakeDiscMap,
+    contactShadowMap,
+    plateMap,
+    flameStreakMap,
+    dispose: () => {
+      carbonMap.dispose();
+      tireSidewallMap.dispose();
+      brakeDiscMap.dispose();
+      contactShadowMap.dispose();
+      plateMap.dispose();
+      flameStreakMap.dispose();
+    },
+  };
+}
+
+export function createProceduralTextures(
+  maxAnisotropy: number,
+  sharedVehicleTextures?: VehicleTextureSet
+): ProceduralTextureSet {
   const aniso = Math.max(1, Math.min(8, maxAnisotropy));
   const rand = seededRand(8821);
 
@@ -543,97 +682,16 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
     buildBillboardTexture('SKYLINE HOTEL', 'MANHATTAN', '#172520', '#0f1722', '#34d399', aniso),
   ];
 
-  // 7. Carbon fiber weave texture for vehicle aero parts
-  const [cfC, cfCtx] = makeCanvas(64, 64);
-  cfCtx.fillStyle = '#0e1116';
-  cfCtx.fillRect(0, 0, 64, 64);
-  for (let y = 0; y < 64; y += 8) {
-    for (let x = 0; x < 64; x += 8) {
-      const even = ((x + y) / 8) % 2 === 0;
-      cfCtx.fillStyle = even ? '#262b34' : '#161a21';
-      cfCtx.fillRect(x, y, 7, 3);
-      cfCtx.fillStyle = even ? '#161a21' : '#262b34';
-      cfCtx.fillRect(x, y + 4, 7, 3);
-    }
-  }
-  const carbonMap = new THREE.CanvasTexture(cfC);
-  carbonMap.wrapS = THREE.RepeatWrapping;
-  carbonMap.wrapT = THREE.RepeatWrapping;
-  carbonMap.repeat.set(8, 8);
-  carbonMap.colorSpace = THREE.SRGBColorSpace;
-  carbonMap.anisotropy = aniso;
-
-  // 8. Tire tread & subtle sidewall text accent
-  const [trC, trCtx] = makeCanvas(128, 128);
-  trCtx.fillStyle = '#111317';
-  trCtx.fillRect(0, 0, 128, 128);
-  trCtx.fillStyle = '#1d2129';
-  for (let y = 0; y < 128; y += 16) {
-    trCtx.fillRect(10, y, 42, 6);
-    trCtx.fillRect(76, y + 8, 42, 6);
-  }
-  const tireSidewallMap = new THREE.CanvasTexture(trC);
-  tireSidewallMap.wrapS = THREE.RepeatWrapping;
-  tireSidewallMap.wrapT = THREE.RepeatWrapping;
-  tireSidewallMap.colorSpace = THREE.SRGBColorSpace;
-
-  // 9. Cross-drilled brake disc texture
-  const [bdC, bdCtx] = makeCanvas(128, 128);
-  bdCtx.fillStyle = '#64748b';
-  bdCtx.fillRect(0, 0, 128, 128);
-  bdCtx.beginPath();
-  bdCtx.arc(64, 64, 58, 0, Math.PI * 2);
-  bdCtx.fillStyle = '#94a3b8';
-  bdCtx.fill();
-  bdCtx.beginPath();
-  bdCtx.arc(64, 64, 24, 0, Math.PI * 2);
-  bdCtx.fillStyle = '#1e293b';
-  bdCtx.fill();
-  bdCtx.fillStyle = '#0f172a';
-  for (let i = 0; i < 16; i++) {
-    const a = (i / 16) * Math.PI * 2;
-    bdCtx.beginPath();
-    bdCtx.arc(64 + Math.cos(a) * 40, 64 + Math.sin(a) * 40, 2.2, 0, Math.PI * 2);
-    bdCtx.arc(64 + Math.cos(a + 0.12) * 49, 64 + Math.sin(a + 0.12) * 49, 2.2, 0, Math.PI * 2);
-    bdCtx.fill();
-  }
-  const brakeDiscMap = new THREE.CanvasTexture(bdC);
-  brakeDiscMap.colorSpace = THREE.SRGBColorSpace;
-
-  // 10. Soft radial contact shadow
-  const [csCanvas, csCtx] = makeCanvas(128, 256);
-  const csGrad = csCtx.createRadialGradient(64, 128, 12, 64, 128, 62);
-  csGrad.addColorStop(0, 'rgba(0, 0, 0, 0.90)');
-  csGrad.addColorStop(0.55, 'rgba(0, 0, 0, 0.48)');
-  csGrad.addColorStop(1, 'rgba(0, 0, 0, 0.0)');
-  csCtx.fillStyle = csGrad;
-  csCtx.save();
-  csCtx.translate(64, 128);
-  csCtx.scale(0.95, 1.9);
-  csCtx.beginPath();
-  csCtx.arc(0, 0, 62, 0, Math.PI * 2);
-  csCtx.fill();
-  csCtx.restore();
-  const contactShadowMap = new THREE.CanvasTexture(csCanvas);
-  contactShadowMap.colorSpace = THREE.SRGBColorSpace;
-
-  // 11. License plate ("SP-001")
-  const [plCanvas, plCtx] = makeCanvas(256, 64);
-  plCtx.fillStyle = '#e2e8f0';
-  plCtx.fillRect(0, 0, 256, 64);
-  plCtx.fillStyle = '#0284c7';
-  plCtx.fillRect(0, 0, 256, 10);
-  plCtx.strokeStyle = '#0f172a';
-  plCtx.lineWidth = 5;
-  plCtx.strokeRect(2.5, 2.5, 251, 59);
-  plCtx.fillStyle = '#0f172a';
-  plCtx.font = 'bold 36px sans-serif';
-  plCtx.textAlign = 'center';
-  plCtx.textBaseline = 'middle';
-  plCtx.fillText('SP-001', 128, 37);
-  const plateMap = new THREE.CanvasTexture(plCanvas);
-  plateMap.colorSpace = THREE.SRGBColorSpace;
-  plateMap.anisotropy = aniso;
+  // 7–11 & 15. Reuse shared vehicle textures when provided (lazy world initialization)
+  const vehicleTex = sharedVehicleTextures ?? createVehicleTextures(aniso);
+  const {
+    carbonMap,
+    tireSidewallMap,
+    brakeDiscMap,
+    contactShadowMap,
+    plateMap,
+    flameStreakMap,
+  } = vehicleTex;
 
   // 12. Start & Finish Gantry Banners
   const makeBanner = (label: string, accent: string): THREE.CanvasTexture => {
@@ -687,22 +745,6 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
   smCtx.fillRect(0, 0, 128, 128);
   const smokePuffMap = new THREE.CanvasTexture(smC);
   smokePuffMap.colorSpace = THREE.SRGBColorSpace;
-
-  // 15. Blue-white exhaust flame cone texture
-  const [flC, flCtx] = makeCanvas(64, 128);
-  const flG = flCtx.createLinearGradient(0, 0, 0, 128);
-  flG.addColorStop(0, 'rgba(255, 255, 255, 1.0)');
-  flG.addColorStop(0.28, 'rgba(125, 211, 252, 0.95)');
-  flG.addColorStop(0.65, 'rgba(37, 99, 235, 0.65)');
-  flG.addColorStop(1, 'rgba(37, 99, 235, 0.0)');
-  flCtx.fillStyle = flG;
-  flCtx.beginPath();
-  flCtx.moveTo(32, 0);
-  flCtx.quadraticCurveTo(60, 48, 32, 128);
-  flCtx.quadraticCurveTo(4, 48, 32, 0);
-  flCtx.fill();
-  const flameStreakMap = new THREE.CanvasTexture(flC);
-  flameStreakMap.colorSpace = THREE.SRGBColorSpace;
 
   // 16. Subtle neutral streetlamp asphalt falloff pool (replaces artificial blue neon discs)
   const [lpC, lpCtx] = makeCanvas(128, 128);
@@ -888,16 +930,13 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
       });
       storefronts.forEach((s) => s.dispose());
       billboards.forEach((b) => b.dispose());
-      carbonMap.dispose();
-      tireSidewallMap.dispose();
-      brakeDiscMap.dispose();
-      contactShadowMap.dispose();
-      plateMap.dispose();
+      if (!sharedVehicleTextures) {
+        vehicleTex.dispose();
+      }
       startBannerMap.dispose();
       finishBannerMap.dispose();
       hazardMap.dispose();
       smokePuffMap.dispose();
-      flameStreakMap.dispose();
       lampPoolMap.dispose();
       chevronMap.dispose();
     },
