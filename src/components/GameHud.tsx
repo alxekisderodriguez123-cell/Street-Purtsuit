@@ -367,12 +367,16 @@ export function GameHud({
           {hud.perf && (
             <div className="mt-2 space-y-0.5 border-t border-white/10 pt-1.5 hud-mono text-[10px] text-slate-300">
               <div className="flex justify-between">
-                <span className="text-slate-400">Avg / Máx</span>
+                <span className="text-slate-400">rAF Avg / Máx</span>
                 <span>{hud.perf.frameMs}ms / {hud.perf.maxFrameMs}ms</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">p50 / p95 / p99</span>
+                <span className="text-slate-400">rAF p50/p95/p99</span>
                 <span>{hud.perf.p50FrameMs} / {hud.perf.p95FrameMs} / {hud.perf.p99FrameMs}ms</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-400">CPU Avg / p95</span>
+                <span>{hud.perf.cpuFrameMs} / {hud.perf.cpuP95FrameMs}ms</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-400">1% Low · &gt;16.7 / &gt;33ms</span>
@@ -381,15 +385,27 @@ export function GameHud({
                 </span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">Física / AI / Render</span>
+                <span className="text-slate-400">Física / AI / Escena</span>
                 <span>
-                  {hud.perf.physicsMs}({hud.perf.physicsSubsteps}x) · {hud.perf.aiMs} · {hud.perf.renderMs}ms
+                  {hud.perf.physicsMs}({hud.perf.physicsSubsteps}x) · {hud.perf.aiMs} · {hud.perf.sceneUpdateMs}ms
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-400">Submit / GPU</span>
+                <span>
+                  {hud.perf.renderMs}ms · {hud.perf.gpuMs !== null ? `${hud.perf.gpuMs}ms` : hud.perf.gpuSupported ? '...' : 'N/D'}
                 </span>
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-400">Draws / Tris / Tex</span>
                 <span>
                   {hud.perf.drawCalls} · {Math.round(hud.perf.triangles / 1000)}k · {hud.perf.textures}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-400">DPR / Scale / Shd</span>
+                <span>
+                  {hud.perf.effectivePixelRatio.toFixed(2)} · {Math.round(hud.perf.renderScale * 100)}% · {hud.perf.shadowMapSize > 0 ? `${hud.perf.shadowMapSize}/${hud.perf.shadowCadence}f` : 'off'}
                 </span>
               </div>
               <div className="flex justify-between">
@@ -402,12 +418,6 @@ export function GameHud({
                 <div className="flex justify-between">
                   <span className="text-slate-400">JS Heap</span>
                   <span>{hud.perf.jsHeapUsedMb} MB</span>
-                </div>
-              )}
-              {hud.perf.gpuMs !== null && (
-                <div className="flex justify-between">
-                  <span className="text-slate-400">GPU</span>
-                  <span>{hud.perf.gpuMs}ms</span>
                 </div>
               )}
             </div>

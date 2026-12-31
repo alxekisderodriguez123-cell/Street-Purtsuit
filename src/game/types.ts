@@ -250,6 +250,8 @@ export interface PerfDiagnostics {
   readonly p95FrameMs: number;
   readonly p99FrameMs: number;
   readonly maxFrameMs: number;
+  readonly cpuFrameMs: number;
+  readonly cpuP95FrameMs: number;
   readonly fps: number;
   readonly onePercentLowFps: number;
   readonly framesOver16_67ms: number;
@@ -258,6 +260,7 @@ export interface PerfDiagnostics {
   readonly physicsMs: number;
   readonly physicsSubsteps: number;
   readonly aiMs: number;
+  readonly sceneUpdateMs: number;
   readonly renderMs: number;
   readonly audioMs: number;
   readonly drawCalls: number;
@@ -266,6 +269,11 @@ export interface PerfDiagnostics {
   readonly textures: number;
   readonly activeEntities: number;
   readonly gpuMs: number | null;
+  readonly gpuSupported: boolean;
+  readonly renderScale: number;
+  readonly effectivePixelRatio: number;
+  readonly shadowMapSize: number;
+  readonly shadowCadence: number;
   readonly jsHeapUsedMb: number | null;
 }
 

@@ -12,6 +12,7 @@ const SKY_VERTEX_SHADER = /* glsl */ `
 
 const SKY_FRAGMENT_SHADER = /* glsl */ `
   uniform float uTime;
+  uniform sampler2D uCloudTex;
   uniform vec3 uMoonDir;
   uniform vec3 uZenithColor;
   uniform vec3 uMidColor;
@@ -26,33 +27,6 @@ const SKY_FRAGMENT_SHADER = /* glsl */ `
   uniform vec3 uCloudMid;
   uniform vec3 uCloudRim;
   varying vec3 vWorldDir;
-
-  float hash(vec2 p) {
-    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
-  }
-
-  float noise(vec2 p) {
-    vec2 i = floor(p);
-    vec2 f = fract(p);
-    vec2 u = f * f * (3.0 - 2.0 * f);
-    float a = hash(i);
-    float b = hash(i + vec2(1.0, 0.0));
-    float c = hash(i + vec2(0.0, 1.0));
-    float d = hash(i + vec2(1.0, 1.0));
-    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-  }
-
-  float fbm(vec2 p) {
-    float v = 0.0;
-    float a = 0.5;
-    mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
-    for (int i = 0; i < 4; i++) {
-      v += a * noise(p);
-      p = rot * p * 2.03 + vec2(13.1, 7.7);
-      a *= 0.5;
-    }
-    return v;
-  }
 
   void main() {
     vec3 dir = normalize(vWorldDir);
@@ -75,30 +49,36 @@ const SKY_FRAGMENT_SHADER = /* glsl */ `
     float haloTight = pow(sunCos, 120.0) * uSunHaloStrength * 1.15;
     float disc = smoothstep(uSunDiscThreshold, uSunDiscThreshold + 0.00055, sunCos);
 
-    float surfaceDetail = 0.88 + 0.12 * noise(dir.xy * 115.0 + dir.z * 75.0);
     col += uSunColor * haloWide;
     col += mix(uSunColor, uSunDiscColor, 0.6) * haloTight;
-    col = mix(col, uSunDiscColor * surfaceDetail * 1.12, disc);
+    if (disc > 0.001) {
+      float detailSample = texture2D(uCloudTex, dir.xy * 18.0 + dir.z * 11.0).b;
+      float surfaceDetail = 0.88 + 0.12 * detailSample;
+      col = mix(col, uSunDiscColor * surfaceDetail * 1.12, disc);
+    }
 
-    // Volumetric multi-layer clouds adapting to time of day
+    // Volumetric multi-layer clouds using precomputed seamless tileable noise texture (3 bilinear taps)
     if (dir.y > 0.015) {
-      vec2 cloudUv = dir.xz / (dir.y + 0.22) * 1.35;
-      vec2 driftA = vec2(uTime * 0.007, uTime * 0.0028);
-      vec2 driftB = vec2(-uTime * 0.010, uTime * 0.0042);
+      vec2 cloudUv = dir.xz / (dir.y + 0.22) * 0.24;
+      vec2 driftA = vec2(uTime * 0.0014, uTime * 0.00056);
+      vec2 driftB = vec2(-uTime * 0.0020, uTime * 0.00084);
+      vec2 lightStep = normalize(sunDir.xz + vec2(0.001)) * 0.026;
 
-      vec2 lightStep = normalize(sunDir.xz + vec2(0.001)) * 0.14;
-      float cBase = fbm(cloudUv * 0.85 + driftA);
-      float cLit = fbm((cloudUv + lightStep) * 0.85 + driftA);
-      float cDetail = fbm(cloudUv * 1.95 + driftB);
+      vec3 baseSample = texture2D(uCloudTex, cloudUv * 0.92 + driftA).rgb;
+      float cLit = texture2D(uCloudTex, (cloudUv + lightStep) * 0.92 + driftA).r;
+      vec3 detailSample = texture2D(uCloudTex, cloudUv * 2.05 + driftB).rgb;
 
-      float densityLow = smoothstep(0.45, 0.82, cBase * 0.74 + cDetail * 0.34);
-      float densityHigh = smoothstep(0.52, 0.85, cDetail * 0.68 + cBase * 0.32) * 0.48;
+      float cBase = baseSample.r;
+      float cDetail = detailSample.g * 0.72 + baseSample.b * 0.28;
+
+      float densityLow = smoothstep(0.44, 0.80, cBase * 0.74 + cDetail * 0.34);
+      float densityHigh = smoothstep(0.51, 0.84, cDetail * 0.68 + cBase * 0.32) * 0.48;
       float horizonFade = smoothstep(0.015, 0.22, dir.y);
 
       float dLow = densityLow * horizonFade * 0.85;
       float dHigh = densityHigh * horizonFade;
 
-      float sunFacing = clamp((cBase - cLit) * 3.4 + 0.42, 0.0, 1.0);
+      float sunFacing = clamp((cBase - cLit) * 3.6 + 0.42, 0.0, 1.0);
       float silverLining = pow(sunCos, 5.0) * (1.0 - smoothstep(0.42, 0.82, cBase));
 
       vec3 highCol = mix(uCloudBelly, uCloudRim, sunFacing * 0.55 + silverLining * 0.5);
@@ -161,16 +141,98 @@ function mulberry32(seedInit: number): () => number {
   };
 }
 
+function periodicHash(ix: number, iy: number, period: number, seed: number): number {
+  const x = ((ix % period) + period) % period;
+  const y = ((iy % period) + period) % period;
+  let h = Math.imul(x + seed * 31, 374761393) + Math.imul(y + seed * 17, 668265263);
+  h = (h ^ (h >>> 13)) >>> 0;
+  h = Math.imul(h, 1274126177) >>> 0;
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+function periodicValueNoise(u: number, v: number, period: number, seed: number): number {
+  const px = u * period;
+  const py = v * period;
+  const ix = Math.floor(px);
+  const iy = Math.floor(py);
+  const fx = px - ix;
+  const fy = py - iy;
+  const sx = fx * fx * (3 - 2 * fx);
+  const sy = fy * fy * (3 - 2 * fy);
+  const a = periodicHash(ix, iy, period, seed);
+  const b = periodicHash(ix + 1, iy, period, seed);
+  const c = periodicHash(ix, iy + 1, period, seed);
+  const d = periodicHash(ix + 1, iy + 1, period, seed);
+  const ab = a + (b - a) * sx;
+  const cd = c + (d - c) * sx;
+  return ab + (cd - ab) * sy;
+}
+
+/**
+ * Generates a seamless tileable RGBA DataTexture encoding multi-octave cloud noise:
+ * - R: low-frequency cloud base fBm (4 octaves)
+ * - G: mid-frequency detail fBm (3 octaves)
+ * - B: fine wisps & celestial disc surface detail (2 octaves)
+ * Generated once on init so the sky shader performs 3 fast bilinear lookups instead of 48 sin-hashes/pixel.
+ */
+export function createTileableCloudTexture(size = 128): THREE.DataTexture {
+  const data = new Uint8Array(size * size * 4);
+  const invSize = 1 / size;
+
+  for (let y = 0; y < size; y++) {
+    const v = y * invSize;
+    for (let x = 0; x < size; x++) {
+      const u = x * invSize;
+
+      // R: 4-octave periodic cloud base
+      const rVal =
+        periodicValueNoise(u, v, 4, 1) * 0.50 +
+        periodicValueNoise(u, v, 8, 2) * 0.25 +
+        periodicValueNoise(u, v, 16, 3) * 0.15 +
+        periodicValueNoise(u, v, 32, 4) * 0.10;
+
+      // G: 3-octave periodic mid-detail layer
+      const gVal =
+        periodicValueNoise(u, v, 8, 11) * 0.55 +
+        periodicValueNoise(u, v, 16, 12) * 0.30 +
+        periodicValueNoise(u, v, 32, 13) * 0.15;
+
+      // B: 2-octave fine wisps & moon/sun surface grain
+      const bVal =
+        periodicValueNoise(u, v, 16, 23) * 0.62 +
+        periodicValueNoise(u, v, 32, 29) * 0.38;
+
+      const idx = (y * size + x) * 4;
+      data[idx + 0] = Math.max(0, Math.min(255, Math.round(rVal * 255)));
+      data[idx + 1] = Math.max(0, Math.min(255, Math.round(gVal * 255)));
+      data[idx + 2] = Math.max(0, Math.min(255, Math.round(bVal * 255)));
+      data[idx + 3] = 255;
+    }
+  }
+
+  const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.generateMipmaps = true;
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 export class NightSkyDome {
   public readonly mesh: THREE.Group;
   private readonly sphereMesh: THREE.Mesh;
   private readonly starsPoints: THREE.Points;
   private readonly skyMaterial: THREE.ShaderMaterial;
   private readonly starMaterial: THREE.ShaderMaterial;
+  private readonly cloudTexture: THREE.DataTexture;
   public readonly moonDirection = new THREE.Vector3(-0.34, 0.34, -0.88).normalize();
 
   constructor() {
     this.mesh = new THREE.Group();
+    this.cloudTexture = createTileableCloudTexture(128);
 
     const geo = new THREE.SphereGeometry(560, 32, 20);
     this.skyMaterial = new THREE.ShaderMaterial({
@@ -178,6 +240,7 @@ export class NightSkyDome {
       fragmentShader: SKY_FRAGMENT_SHADER,
       uniforms: {
         uTime: { value: 0 },
+        uCloudTex: { value: this.cloudTexture },
         uMoonDir: { value: this.moonDirection.clone() },
         uZenithColor: { value: new THREE.Color(0x030816) },
         uMidColor: { value: new THREE.Color(0x091632) },
@@ -300,6 +363,7 @@ export class NightSkyDome {
   public dispose(): void {
     this.sphereMesh.geometry.dispose();
     this.skyMaterial.dispose();
+    this.cloudTexture.dispose();
     this.starsPoints.geometry.dispose();
     this.starMaterial.dispose();
   }

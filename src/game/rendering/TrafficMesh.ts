@@ -11,6 +11,79 @@ interface TrafficWheelRig {
   baseZ: number;
 }
 
+let sharedTrafficMats: {
+  darkTrimMat: THREE.MeshStandardMaterial;
+  glassMat: THREE.MeshPhysicalMaterial;
+  chromeMat: THREE.MeshStandardMaterial;
+  tireMat: THREE.MeshStandardMaterial;
+  rimMat: THREE.MeshStandardMaterial;
+  amberMat: THREE.MeshStandardMaterial;
+  shadowMat: THREE.MeshBasicMaterial;
+  helmetMat: THREE.MeshPhysicalMaterial;
+  jacketMat: THREE.MeshStandardMaterial;
+} | null = null;
+
+function getSharedTrafficMaterials() {
+  if (!sharedTrafficMats) {
+    sharedTrafficMats = {
+      darkTrimMat: new THREE.MeshStandardMaterial({
+        color: 0x11161f,
+        roughness: 0.82,
+        metalness: 0.15,
+      }),
+      glassMat: new THREE.MeshPhysicalMaterial({
+        color: 0x0b1624,
+        roughness: 0.10,
+        metalness: 0.20,
+        clearcoat: 0.72,
+        clearcoatRoughness: 0.14,
+        envMapIntensity: 0.72,
+        transparent: true,
+        opacity: 0.86,
+      }),
+      chromeMat: new THREE.MeshStandardMaterial({
+        color: 0xcbd5e1,
+        roughness: 0.26,
+        metalness: 0.82,
+        envMapIntensity: 0.78,
+      }),
+      tireMat: new THREE.MeshStandardMaterial({
+        color: 0x15181e,
+        roughness: 0.88,
+        metalness: 0.08,
+      }),
+      rimMat: new THREE.MeshStandardMaterial({
+        color: 0x94a3b8,
+        roughness: 0.34,
+        metalness: 0.78,
+        envMapIntensity: 0.75,
+      }),
+      amberMat: new THREE.MeshStandardMaterial({
+        color: 0xf59e0b,
+        emissive: 0xf59e0b,
+        emissiveIntensity: 1.8,
+        roughness: 0.2,
+      }),
+      shadowMat: new THREE.MeshBasicMaterial({
+        color: 0x000000,
+        transparent: true,
+        opacity: 0.48,
+        depthWrite: false,
+      }),
+      jacketMat: new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.72 }),
+      helmetMat: new THREE.MeshPhysicalMaterial({
+        color: 0xf1f5f9,
+        roughness: 0.28,
+        metalness: 0.22,
+        clearcoat: 0.65,
+        clearcoatRoughness: 0.18,
+        envMapIntensity: 0.50,
+      }),
+    };
+  }
+  return sharedTrafficMats;
+}
+
 /**
  * Lightweight, high-detail pooled 3D meshes for urban traffic vehicles:
  * - sedan (4-door notchback with cabin, lights & 4 wheels)
@@ -41,45 +114,22 @@ export class TrafficMesh {
     this.root.add(this.chassisPivot);
     this.chassisPivot.add(this.bodyGroup);
 
+    const shared = getSharedTrafficMaterials();
+    const { darkTrimMat, glassMat, chromeMat, tireMat, rimMat, amberMat, shadowMat } = shared;
+
     this.paintMat = new THREE.MeshPhysicalMaterial({
       color: paintHex,
-      roughness: category === 'box_truck' ? 0.42 : 0.26,
-      metalness: category === 'box_truck' ? 0.22 : 0.45,
-      clearcoat: category === 'box_truck' ? 0.35 : 0.85,
-      clearcoatRoughness: 0.14,
-    });
-    const darkTrimMat = new THREE.MeshStandardMaterial({
-      color: 0x11161f,
-      roughness: 0.82,
-      metalness: 0.15,
-    });
-    const glassMat = new THREE.MeshPhysicalMaterial({
-      color: 0x0b1624,
-      roughness: 0.08,
-      metalness: 0.2,
-      clearcoat: 0.9,
-      transparent: true,
-      opacity: 0.86,
-    });
-    const chromeMat = new THREE.MeshStandardMaterial({
-      color: 0xcbd5e1,
-      roughness: 0.22,
-      metalness: 0.88,
+      roughness: category === 'box_truck' ? 0.44 : 0.34,
+      metalness: category === 'box_truck' ? 0.20 : 0.26,
+      clearcoat: category === 'box_truck' ? 0.35 : 0.64,
+      clearcoatRoughness: category === 'box_truck' ? 0.22 : 0.20,
+      reflectivity: 0.58,
+      envMapIntensity: category === 'box_truck' ? 0.45 : 0.50,
     });
     const cargoMat = new THREE.MeshStandardMaterial({
       color: category === 'box_truck' ? paintHex : 0xe2e8f0,
       roughness: 0.62,
       metalness: 0.12,
-    });
-    const tireMat = new THREE.MeshStandardMaterial({
-      color: 0x15181e,
-      roughness: 0.88,
-      metalness: 0.08,
-    });
-    const rimMat = new THREE.MeshStandardMaterial({
-      color: 0x94a3b8,
-      roughness: 0.32,
-      metalness: 0.82,
     });
     this.headlightMat = new THREE.MeshStandardMaterial({
       color: 0xfff8e7,
@@ -93,32 +143,8 @@ export class TrafficMesh {
       emissiveIntensity: 2.2,
       roughness: 0.18,
     });
-    const amberMat = new THREE.MeshStandardMaterial({
-      color: 0xf59e0b,
-      emissive: 0xf59e0b,
-      emissiveIntensity: 1.8,
-      roughness: 0.2,
-    });
-    const shadowMat = new THREE.MeshBasicMaterial({
-      color: 0x000000,
-      transparent: true,
-      opacity: 0.48,
-      depthWrite: false,
-    });
 
-    this.disposables.push(
-      this.paintMat,
-      darkTrimMat,
-      glassMat,
-      chromeMat,
-      cargoMat,
-      tireMat,
-      rimMat,
-      this.headlightMat,
-      this.taillightMat,
-      amberMat,
-      shadowMat
-    );
+    this.disposables.push(this.paintMat, cargoMat, this.headlightMat, this.taillightMat);
 
     const addBox = (
       w: number,
@@ -188,18 +214,11 @@ export class TrafficMesh {
       addBox(0.18, 0.11, 0.06, 0, 0.78, -0.84, this.headlightMat);
       addBox(0.16, 0.07, 0.06, 0, 0.82, 0.84, this.taillightMat);
 
-      // Rider torso & glossy helmet
-      const jacketMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.72 });
-      const helmetMat = new THREE.MeshPhysicalMaterial({
-        color: 0xf1f5f9,
-        roughness: 0.18,
-        metalness: 0.25,
-        clearcoat: 0.95,
-      });
+      // Rider torso & glossy helmet (shared materials)
       const helmetGeo = new THREE.SphereGeometry(0.165, 14, 12);
-      this.disposables.push(jacketMat, helmetMat, helmetGeo);
-      addBox(0.38, 0.46, 0.26, 0, 1.04, 0.12, jacketMat, 0.42);
-      const helmet = new THREE.Mesh(helmetGeo, helmetMat);
+      this.disposables.push(helmetGeo);
+      addBox(0.38, 0.46, 0.26, 0, 1.04, 0.12, shared.jacketMat, 0.42);
+      const helmet = new THREE.Mesh(helmetGeo, shared.helmetMat);
       helmet.position.set(0, 1.32, -0.02);
       this.bodyGroup.add(helmet);
     } else if (category === 'box_truck') {

@@ -155,4 +155,158 @@ export function detectSoftwareWebGL(
     return false;
   }
 }
+export interface DynamicResolutionState {
+  scale: number;
+  effectivePixelRatio: number;
+  smoothedFrameMs: number;
+  changed: boolean;
+}
 
+/**
+ * Device-aware dynamic resolution scaler independent of the selected visual quality preset.
+ * Uses EMA smoothing, hysteresis thresholds, sample counters, and cooldown to prevent oscillation.
+ * Keeps CSS canvas dimensions and aspect ratio completely unchanged.
+ */
+export class DynamicResolutionController {
+  private readonly minScale: number;
+  private readonly maxScale: number;
+  private readonly targetFrameMs: number;
+  private readonly downscaleThresholdMs: number;
+  private readonly upscaleThresholdMs: number;
+  private readonly downscaleStep: number;
+  private readonly upscaleStep: number;
+  private readonly downscaleSamplesRequired: number;
+  private readonly upscaleSamplesRequired: number;
+  private readonly cooldownFramesRequired: number;
+
+  private scale = 1.0;
+  private smoothedFrameMs = 16.67;
+  private slowCount = 0;
+  private fastCount = 0;
+  private cooldownFrames = 0;
+  private seeded = false;
+
+  constructor(options?: {
+    minScale?: number;
+    maxScale?: number;
+    targetFrameMs?: number;
+    downscaleThresholdMs?: number;
+    upscaleThresholdMs?: number;
+    downscaleStep?: number;
+    upscaleStep?: number;
+    downscaleSamplesRequired?: number;
+    upscaleSamplesRequired?: number;
+    cooldownFramesRequired?: number;
+  }) {
+    this.minScale = options?.minScale ?? 0.72;
+    this.maxScale = options?.maxScale ?? 1.0;
+    this.targetFrameMs = options?.targetFrameMs ?? 16.67;
+    this.downscaleThresholdMs = options?.downscaleThresholdMs ?? 17.8;
+    this.upscaleThresholdMs = options?.upscaleThresholdMs ?? 14.4;
+    this.downscaleStep = options?.downscaleStep ?? 0.08;
+    this.upscaleStep = options?.upscaleStep ?? 0.05;
+    this.downscaleSamplesRequired = options?.downscaleSamplesRequired ?? 20;
+    this.upscaleSamplesRequired = options?.upscaleSamplesRequired ?? 90;
+    this.cooldownFramesRequired = options?.cooldownFramesRequired ?? 24;
+  }
+
+  public getScale(): number {
+    return this.scale;
+  }
+
+  public getSmoothedFrameMs(): number {
+    return this.smoothedFrameMs;
+  }
+
+  public reset(initialScale = 1.0): void {
+    this.scale = Math.max(this.minScale, Math.min(this.maxScale, initialScale));
+    this.smoothedFrameMs = this.targetFrameMs;
+    this.slowCount = 0;
+    this.fastCount = 0;
+    this.cooldownFrames = 20; // Brief settle period after mode/preset/visibility change
+    this.seeded = false;
+  }
+
+  public computeEffectivePixelRatio(
+    nativeDpr: number,
+    presetMaxDpr: number,
+    isSoftwareGl: boolean
+  ): number {
+    if (isSoftwareGl) return 1.0;
+    const baseCap = Math.min(Math.max(1.0, nativeDpr || 1.0), presetMaxDpr);
+    const minDpr = Math.min(baseCap, Math.max(0.75, baseCap * this.minScale));
+    const scaled = baseCap * this.scale;
+    return Number(Math.max(minDpr, Math.min(baseCap, scaled)).toFixed(3));
+  }
+
+  public sampleFrame(
+    intervalMs: number,
+    nativeDpr: number,
+    presetMaxDpr: number,
+    isSoftwareGl: boolean
+  ): DynamicResolutionState {
+    if (isSoftwareGl || !Number.isFinite(intervalMs) || intervalMs < 2 || intervalMs > 120) {
+      return {
+        scale: isSoftwareGl ? 1.0 : this.scale,
+        effectivePixelRatio: this.computeEffectivePixelRatio(nativeDpr, presetMaxDpr, isSoftwareGl),
+        smoothedFrameMs: this.smoothedFrameMs,
+        changed: false,
+      };
+    }
+
+    if (!this.seeded) {
+      this.smoothedFrameMs = intervalMs;
+      this.seeded = true;
+    } else {
+      this.smoothedFrameMs += (intervalMs - this.smoothedFrameMs) * 0.14;
+    }
+
+    if (this.cooldownFrames > 0) {
+      this.cooldownFrames -= 1;
+      return {
+        scale: this.scale,
+        effectivePixelRatio: this.computeEffectivePixelRatio(nativeDpr, presetMaxDpr, false),
+        smoothedFrameMs: this.smoothedFrameMs,
+        changed: false,
+      };
+    }
+
+    let changed = false;
+    if (this.smoothedFrameMs > this.downscaleThresholdMs) {
+      this.slowCount += 1;
+      this.fastCount = 0;
+      if (this.slowCount >= this.downscaleSamplesRequired && this.scale > this.minScale + 0.001) {
+        const next = Math.max(this.minScale, Number((this.scale - this.downscaleStep).toFixed(3)));
+        if (next !== this.scale) {
+          this.scale = next;
+          changed = true;
+          this.cooldownFrames = this.cooldownFramesRequired;
+        }
+        this.slowCount = 0;
+      }
+    } else if (this.smoothedFrameMs < this.upscaleThresholdMs) {
+      this.fastCount += 1;
+      this.slowCount = 0;
+      if (this.fastCount >= this.upscaleSamplesRequired && this.scale < this.maxScale - 0.001) {
+        const next = Math.min(this.maxScale, Number((this.scale + this.upscaleStep).toFixed(3)));
+        if (next !== this.scale) {
+          this.scale = next;
+          changed = true;
+          this.cooldownFrames = this.cooldownFramesRequired * 2;
+        }
+        this.fastCount = 0;
+      }
+    } else {
+      // Deadband hysteresis zone: gently bleed counters instead of oscillating
+      if (this.slowCount > 0) this.slowCount -= 1;
+      if (this.fastCount > 0) this.fastCount -= 1;
+    }
+
+    return {
+      scale: this.scale,
+      effectivePixelRatio: this.computeEffectivePixelRatio(nativeDpr, presetMaxDpr, false),
+      smoothedFrameMs: this.smoothedFrameMs,
+      changed,
+    };
+  }
+}

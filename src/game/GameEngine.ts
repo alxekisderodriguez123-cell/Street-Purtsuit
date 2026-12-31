@@ -18,9 +18,14 @@ import {
   type EngineAudioProfileId,
 } from './audio';
 import { ChaseCamera } from './camera/ChaseCamera';
-import { GRAPHICS_PRESETS, detectSoftwareWebGL, inspectWebGLRenderer } from './config/graphicsConfig';
+import {
+  DynamicResolutionController,
+  GRAPHICS_PRESETS,
+  detectSoftwareWebGL,
+  inspectWebGLRenderer,
+} from './config/graphicsConfig';
 import { DEFAULT_VEHICLE_CONFIG } from './config/vehicleConfig';
-import { PerfMonitor, type PerfSnapshot } from './debug/PerfMonitor';
+import { GpuTimerQuery, PerfMonitor, type PerfSnapshot } from './debug/PerfMonitor';
 import { getEnvironmentPreset, type EnvironmentPresetId } from './environment/EnvironmentPresets';
 import { InputManager, type TouchAction } from './input/InputManager';
 import { VehiclePhysics } from './physics/VehiclePhysics';
@@ -141,8 +146,8 @@ function lerpPose(
 }
 
 /**
- * Lightweight 6-tap peripheral radial motion blur shader.
- * Keeps center car & road ahead completely crisp while adding speed sensation at screen edges.
+ * Lightweight 4-tap peripheral radial motion blur shader with center early-out.
+ * Keeps center car & road ahead completely crisp while cutting peripheral texture taps by 33%.
  * DOM HUD and touch controls render above the canvas so they remain 100% sharp.
  */
 const RadialMotionBlurShader = {
@@ -169,15 +174,17 @@ const RadialMotionBlurShader = {
       }
       vec2 toEdge = vUv - vec2(0.5);
       float dist = length(toEdge);
-      float mask = smoothstep(0.18, 0.72, dist);
+      float mask = smoothstep(0.22, 0.74, dist);
+      if (mask <= 0.005) {
+        gl_FragColor = texture2D(tDiffuse, vUv);
+        return;
+      }
       vec2 stepVec = toEdge * (uStrength * mask);
 
-      vec4 accum = texture2D(tDiffuse, vUv) * 0.30;
-      accum += texture2D(tDiffuse, vUv - stepVec * 0.28) * 0.20;
-      accum += texture2D(tDiffuse, vUv - stepVec * 0.56) * 0.16;
-      accum += texture2D(tDiffuse, vUv - stepVec * 0.84) * 0.14;
-      accum += texture2D(tDiffuse, vUv - stepVec * 1.12) * 0.11;
-      accum += texture2D(tDiffuse, vUv - stepVec * 1.40) * 0.09;
+      vec4 accum = texture2D(tDiffuse, vUv) * 0.40;
+      accum += texture2D(tDiffuse, vUv - stepVec * 0.42) * 0.27;
+      accum += texture2D(tDiffuse, vUv - stepVec * 0.88) * 0.20;
+      accum += texture2D(tDiffuse, vUv - stepVec * 1.32) * 0.13;
       gl_FragColor = accum;
     }
   `,
@@ -319,10 +326,21 @@ export class GameEngine {
   private worldAnimTimer = 0;
 
   // Unconditional lightweight diagnostics (backed by PerfMonitor fixed Float32Array ring buffers)
+  private readonly dynRes = new DynamicResolutionController();
+  private readonly gpuTimer = new GpuTimerQuery(4);
+  private effectivePixelRatio = 1;
+  private lastComposerWidth = 0;
+  private lastComposerHeight = 0;
+  private lastComposerPixelRatio = 0;
+  private shadowUpdateCounter = 0;
+  private shadowCadence = 0;
   private lastPhysicsMs = 0;
   private lastPhysicsSubsteps = 0;
+  private lastSceneUpdateMs = 0;
   private lastRenderMs = 0;
   private lastAudioMs = 0;
+  private lastRenderCalls = 0;
+  private lastRenderTriangles = 0;
   private lastGpuMs: number | null = null;
   private lastNearestPoliceDist = Infinity;
   private pendingShotsCount = 0;
@@ -338,12 +356,18 @@ export class GameEngine {
   private readonly handleContextLostBound = (e: Event) => {
     e.preventDefault();
     this.contextLost = true;
+    this.gpuTimer.dispose();
+    this.perfMonitor.setGpuTimingState(false, null);
+    this.lastGpuMs = null;
     this.cancelScheduledFrame();
     this.resetFrameTiming();
     this.callbacks.onContextLost?.(true);
   };
   private readonly handleContextRestoredBound = () => {
     this.contextLost = false;
+    const supported = this.gpuTimer.init(this.renderer.getContext());
+    this.perfMonitor.setGpuTimingState(supported, null);
+    this.renderer.shadowMap.needsUpdate = true;
     this.resetFrameTiming();
     this.callbacks.onContextLost?.(false);
     if (!this.disposed && !this.pausedByVisibility && !document.hidden) {
@@ -475,6 +499,11 @@ export class GameEngine {
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.12;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.autoUpdate = false;
+    this.renderer.shadowMap.needsUpdate = true;
+    this.renderer.info.autoReset = false;
+    const gpuTimerSupported = this.gpuTimer.init(this.renderer.getContext());
+    this.perfMonitor.setGpuTimingState(gpuTimerSupported, null);
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
     this.renderer.domElement.style.height = '100%';
@@ -602,9 +631,9 @@ export class GameEngine {
 
           this.keyLight = new THREE.DirectionalLight(0xb0c9eb, 1.28);
           this.keyLight.shadow.mapSize.set(1024, 1024);
-          this.keyLight.shadow.camera.near = 2;
-          this.keyLight.shadow.camera.far = 120;
-          const d = 32;
+          this.keyLight.shadow.camera.near = 8;
+          this.keyLight.shadow.camera.far = 96;
+          const d = 24;
           this.keyLight.shadow.camera.left = -d;
           this.keyLight.shadow.camera.right = d;
           this.keyLight.shadow.camera.top = d;
@@ -1099,7 +1128,7 @@ export class GameEngine {
     if (!mesh) {
       const spec = getPoliceSpecByCategory(category);
       mesh = new VehicleMesh(spec.physics, this.vehicleTextures, 20, spec.visual, true);
-      mesh.setHeadlightMode(false);
+      mesh.setDynamicLightMode('off');
       mesh.skidMarks.visible = false;
       const env = getEnvironmentPreset(this.environmentId);
       mesh.setEnvironmentLighting(
@@ -1398,15 +1427,26 @@ export class GameEngine {
 
   private applyGraphicsQuality(quality: GraphicsQuality): void {
     const preset = GRAPHICS_PRESETS[quality];
-    const ratio = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, preset.maxPixelRatio);
-    this.renderer.setPixelRatio(ratio);
+    this.dynRes.reset(1.0);
+    this.effectivePixelRatio = this.dynRes.computeEffectivePixelRatio(
+      window.devicePixelRatio || 1,
+      preset.maxPixelRatio,
+      this.isSoftwareGl
+    );
+    this.renderer.setPixelRatio(this.effectivePixelRatio);
 
     const shadowsOn = !this.isSoftwareGl && preset.shadowsEnabled;
     this.renderer.shadowMap.enabled = shadowsOn;
+    this.renderer.shadowMap.autoUpdate = false;
+    this.shadowCadence = shadowsOn ? 2 : 0;
+    this.shadowUpdateCounter = 0;
+    if (shadowsOn) {
+      this.renderer.shadowMap.needsUpdate = true;
+    }
     this.garageScene.setQualityShadows(shadowsOn, quality === 'high' ? 1024 : 512);
 
     if (!this.worldCoreReady || !this.keyLight || !this.worldMesh || !this.vehicleEffects) {
-      this.handleResize();
+      this.handleResize(true);
       return;
     }
 
@@ -1420,6 +1460,7 @@ export class GameEngine {
         this.keyLight.shadow.map?.dispose();
         this.keyLight.shadow.map = null;
       }
+      this.renderer.shadowMap.needsUpdate = true;
     }
 
     if (this.scene.fog instanceof THREE.FogExp2) {
@@ -1434,7 +1475,7 @@ export class GameEngine {
     this.vehicleEffects.setBudget(preset.particleBudget);
     this.fleetMeshes.forEach((m, id) => {
       const isSelected = id === this.selectedVehicleId;
-      m.setHeadlightMode(isSelected && quality !== 'low');
+      m.setDynamicLightMode(isSelected ? (quality === 'low' ? 'single' : 'dual') : 'off');
     });
 
     this.useBloom = !this.isSoftwareGl && preset.bloomEnabled;
@@ -1452,7 +1493,7 @@ export class GameEngine {
     }
 
     this.applyEnvironmentPreset(this.environmentId);
-    this.handleResize();
+    this.handleResize(true);
   }
 
   private ensureComposerReadyIfNeeded(): void {
@@ -1526,7 +1567,7 @@ export class GameEngine {
       const dx = lp.x - vx;
       const dz = lp.z - vz;
       const d2 = dx * dx + dz * dz;
-      if (d2 > 4200) continue;
+      if (d2 > 2704) continue;
 
       let worstSlot = -1;
       let worstDist = d2;
@@ -1589,7 +1630,7 @@ export class GameEngine {
     return this.perfMonitor.getSnapshot();
   }
 
-  private handleResize(): void {
+  private handleResize(force = false): void {
     if (this.disposed) return;
     const width = Math.max(1, this.container.clientWidth);
     const height = Math.max(1, this.container.clientHeight);
@@ -1598,8 +1639,34 @@ export class GameEngine {
     this.camera.updateProjectionMatrix();
     this.garageScene.setAspect(aspect);
     this.renderer.setSize(width, height, false);
-    this.composer?.setSize(width, height);
-    this.bloomPass?.resolution.set(Math.max(1, Math.floor(width * 0.5)), Math.max(1, Math.floor(height * 0.5)));
+    this.updateComposerSizeIfNeeded(width, height, this.effectivePixelRatio, force);
+  }
+
+  private updateComposerSizeIfNeeded(
+    width: number,
+    height: number,
+    pixelRatio: number,
+    force = false
+  ): void {
+    if (!this.composer) return;
+    if (
+      !force &&
+      this.lastComposerWidth === width &&
+      this.lastComposerHeight === height &&
+      Math.abs(this.lastComposerPixelRatio - pixelRatio) < 0.005
+    ) {
+      return;
+    }
+    this.lastComposerWidth = width;
+    this.lastComposerHeight = height;
+    this.lastComposerPixelRatio = pixelRatio;
+    this.composer.setPixelRatio(pixelRatio);
+    this.composer.setSize(width, height);
+    if (this.bloomPass) {
+      const bw = Math.max(1, Math.floor(width * pixelRatio * 0.5));
+      const bh = Math.max(1, Math.floor(height * pixelRatio * 0.5));
+      this.bloomPass.resolution.set(bw, bh);
+    }
   }
 
   private resetFrameTiming(): void {
@@ -1615,6 +1682,7 @@ export class GameEngine {
     this.lastLampScanX = 1e9;
     this.lastLampScanZ = 1e9;
     this.worldAnimTimer = 0;
+    this.shadowUpdateCounter = 0;
     this.lastNearestPoliceDist = Infinity;
     this.pendingShotsCount = 0;
     this.pendingShotMinDist = Infinity;
@@ -1622,6 +1690,10 @@ export class GameEngine {
     this.prevRacerPoses.clear();
     this.prevPolicePoses.clear();
     this.prevTrafficPoses.clear();
+    this.dynRes.reset(this.dynRes.getScale());
+    if (this.renderer.shadowMap.enabled) {
+      this.renderer.shadowMap.needsUpdate = true;
+    }
   }
 
   private cancelScheduledFrame(): void {
@@ -1776,7 +1848,13 @@ export class GameEngine {
       this.recordFpsSample(rawMenuDt);
 
       this.garageScene.update(menuDt, true);
+      this.renderer.info.reset();
+      if (this.renderer.shadowMap.enabled) {
+        this.renderer.shadowMap.needsUpdate = true;
+      }
       this.renderer.render(this.garageScene.scene, this.garageScene.camera);
+      this.lastRenderCalls = this.renderer.info.render.calls;
+      this.lastRenderTriangles = this.renderer.info.render.triangles;
       this.firstFrameRenderedForMode = true;
       if (!this.garageScene.isEnvironmentReady()) {
         this.perfMonitor.begin('garagePmrem');
@@ -1846,18 +1924,35 @@ export class GameEngine {
       this.vehicleMesh.syncFromPhysics(this.physics.state, this.physics.config, dt, 0, 0);
       worldMesh.update(this.totalTimeSec);
       skyDome.update(this.totalTimeSec, this.camera.position);
+      this.renderer.info.reset();
+      if (this.renderer.shadowMap.enabled) {
+        this.shadowUpdateCounter += 1;
+        if (this.shadowUpdateCounter >= this.shadowCadence) {
+          this.shadowUpdateCounter = 0;
+          this.renderer.shadowMap.needsUpdate = true;
+        }
+      }
+      const envGpuPolled = this.gpuTimer.poll();
+      if (envGpuPolled !== null) {
+        this.lastGpuMs = envGpuPolled;
+      }
+      this.perfMonitor.setGpuTimingState(this.gpuTimer.isSupported(), envGpuPolled);
+      this.gpuTimer.beginFrame();
       if (this.useBloom && this.composer) {
         this.composer.render();
       } else {
         this.renderer.render(this.scene, this.camera);
       }
+      this.gpuTimer.endFrame();
+      this.lastRenderCalls = this.renderer.info.render.calls;
+      this.lastRenderTriangles = this.renderer.info.render.triangles;
       this.firstFrameRenderedForMode = true;
       const envFrameMs = this.perfMonitor.end('tick');
       if (tickStart > 0) {
         this.perfMonitor.recordFrame(
           envFrameMs,
           this.worldInitialized ? 'envRender' : 'worldInitStage',
-          this.renderer.info.render.calls
+          this.lastRenderCalls
         );
       }
       this.scheduleNextFrame(true);
@@ -1961,17 +2056,39 @@ export class GameEngine {
     this.finishTimeSec = playerRacer.finishTimeSec;
     this.topSpeedKmh = playerRacer.topSpeedKmh;
 
+    const sceneUpdateStart = performance.now();
     // Prepare phase-locked camera interpolation state matching rendered player pose
     Object.assign(this.camInterpState, this.physics.state);
 
     // 1. Sync ALL 4 fleet racers (player + 3 CPU rivals) with interpolated 60 Hz visual pose
+    // Dynamic light tiering: player keeps dual (single on LOW); at most 1 nearest rival gets a real SpotLight on HIGH
+    let nearestRivalId: string | null = null;
+    let nearestRivalDistSq = 55 * 55;
+    if (this.graphicsQuality === 'high' && !this.isSoftwareGl) {
+      for (let i = 0; i < this.raceManager.racers.length; i++) {
+        const r = this.raceManager.racers[i];
+        if (r.isPlayer) continue;
+        const dx = r.physics.state.x - this.physics.state.x;
+        const dz = r.physics.state.z - this.physics.state.z;
+        const d2 = dx * dx + dz * dz;
+        if (d2 < nearestRivalDistSq) {
+          nearestRivalDistSq = d2;
+          nearestRivalId = r.spec.id;
+        }
+      }
+    }
+
     for (let i = 0; i < this.raceManager.racers.length; i++) {
       const r = this.raceManager.racers[i];
       const mesh = this.fleetMeshes.get(r.spec.id);
       if (!mesh) continue;
       if (!mesh.root.visible) {
         mesh.root.visible = true;
-        mesh.setHeadlightMode(r.isPlayer && this.graphicsQuality !== 'low');
+      }
+      if (r.isPlayer) {
+        mesh.setDynamicLightMode(this.graphicsQuality === 'low' ? 'single' : 'dual');
+      } else {
+        mesh.setDynamicLightMode(r.spec.id === nearestRivalId ? 'single' : 'off');
       }
       const prevPose = this.prevRacerPoses.get(r.id);
       const renderPose = prevPose
@@ -2060,6 +2177,7 @@ export class GameEngine {
     }
 
     let nearestDistSq = Infinity;
+    let nearestPoliceMesh: VehicleMesh | null = null;
     let nearestX = 0;
     let nearestY = 0;
     let nearestZ = 0;
@@ -2072,6 +2190,8 @@ export class GameEngine {
         entry = { mesh: pm, category: u.category };
         this.activePoliceMeshes.set(u.id, entry);
       }
+      // Clear dynamic light by default; only the closest active unit within 52m gets a real SpotLight on MEDIA/ALTA
+      entry.mesh.setDynamicLightMode('off');
       const prevPol = this.prevPolicePoses.get(u.id);
       const polPose = prevPol
         ? lerpPose(this.tmpInterpPose, prevPol, u.physics.state, interpAlpha)
@@ -2122,10 +2242,20 @@ export class GameEngine {
 
       if (!u.wrecked && distSq < nearestDistSq) {
         nearestDistSq = distSq;
+        nearestPoliceMesh = entry.mesh;
         nearestX = u.physics.state.x;
         nearestY = u.physics.state.y;
         nearestZ = u.physics.state.z;
       }
+    }
+
+    if (
+      nearestPoliceMesh &&
+      nearestDistSq < 52 * 52 &&
+      this.graphicsQuality !== 'low' &&
+      !this.isSoftwareGl
+    ) {
+      nearestPoliceMesh.setDynamicLightMode('single');
     }
 
     const nearestDist = nearestDistSq < Infinity ? Math.sqrt(nearestDistSq) : Infinity;
@@ -2168,6 +2298,8 @@ export class GameEngine {
     }
     skyDome.update(this.totalTimeSec, this.camera.position);
     vehicleEffects.update(dt, this.camInterpState, this.camera);
+    this.lastSceneUpdateMs = performance.now() - sceneUpdateStart;
+    this.perfMonitor.recordSample('sceneUpdate', this.lastSceneUpdateMs);
 
     // Zero-allocation procedural audio update (engine, tires, wind, siren, pooled weapons, impacts)
     const audioStart = performance.now();
@@ -2253,13 +2385,52 @@ export class GameEngine {
       this.motionBlurPass.uniforms.uStrength.value = this.motionBlurStrength;
     }
 
-    // Use composer ONLY when selective bloom or peripheral motion blur is enabled
+    // Dynamic resolution scaling driven by real rAF frame intervals (with hysteresis & cooldown)
+    const dynResState = this.dynRes.sampleFrame(
+      rawDt * 1000,
+      window.devicePixelRatio || 1,
+      GRAPHICS_PRESETS[this.graphicsQuality].maxPixelRatio,
+      this.isSoftwareGl
+    );
+    if (dynResState.changed && Math.abs(dynResState.effectivePixelRatio - this.effectivePixelRatio) > 0.005) {
+      this.effectivePixelRatio = dynResState.effectivePixelRatio;
+      this.renderer.setPixelRatio(this.effectivePixelRatio);
+      this.updateComposerSizeIfNeeded(
+        Math.max(1, this.container.clientWidth),
+        Math.max(1, this.container.clientHeight),
+        this.effectivePixelRatio,
+        true
+      );
+    }
+
+    // Controlled shadow map update cadence (avoids redundant full shadow pass every frame)
+    if (this.renderer.shadowMap.enabled && this.shadowCadence > 0) {
+      this.shadowUpdateCounter += 1;
+      if (this.shadowUpdateCounter >= this.shadowCadence) {
+        this.shadowUpdateCounter = 0;
+        this.renderer.shadowMap.needsUpdate = true;
+      }
+    }
+
+    // Poll async WebGL2 GPU timer from previous frames (non-blocking)
+    const polledGpuMs = this.gpuTimer.poll();
+    if (polledGpuMs !== null) {
+      this.lastGpuMs = polledGpuMs;
+    }
+    this.perfMonitor.setGpuTimingState(this.gpuTimer.isSupported(), polledGpuMs);
+
+    // Aggregate draw calls & triangles accurately across ALL EffectComposer passes
+    this.renderer.info.reset();
     const renderStart = performance.now();
+    this.gpuTimer.beginFrame();
     if ((this.useBloom || this.useMotionBlur) && this.composer) {
       this.composer.render();
     } else {
       this.renderer.render(this.scene, this.camera);
     }
+    this.gpuTimer.endFrame();
+    this.lastRenderCalls = this.renderer.info.render.calls;
+    this.lastRenderTriangles = this.renderer.info.render.triangles;
     this.firstFrameRenderedForMode = true;
     const renderMs = performance.now() - renderStart;
     this.lastRenderMs = renderMs;
@@ -2279,7 +2450,7 @@ export class GameEngine {
         : measuredPhysMs >= renderMs
         ? 'physics'
         : 'render';
-      this.perfMonitor.recordFrame(totalFrameMs, dominant, this.renderer.info.render.calls);
+      this.perfMonitor.recordFrame(totalFrameMs, dominant, this.lastRenderCalls);
     }
 
     this.scheduleNextFrame(true);
@@ -2301,8 +2472,8 @@ export class GameEngine {
       geometries: this.renderer.info.memory.geometries,
       textures: this.renderer.info.memory.textures,
       programs: this.renderer.info.programs?.length ?? 0,
-      calls: this.renderer.info.render.calls,
-      triangles: this.renderer.info.render.triangles,
+      calls: this.lastRenderCalls,
+      triangles: this.lastRenderTriangles,
     });
     const perfSnap = this.perfMonitor.getSnapshot();
     const onePercentLowFps =
@@ -2350,6 +2521,8 @@ export class GameEngine {
         p95FrameMs: perfSnap.p95FrameMs,
         p99FrameMs: perfSnap.p99FrameMs,
         maxFrameMs: perfSnap.worstFrameMs,
+        cpuFrameMs: perfSnap.avgCpuFrameMs,
+        cpuP95FrameMs: perfSnap.p95CpuFrameMs,
         fps: this.currentFps,
         onePercentLowFps,
         framesOver16_67ms: perfSnap.framesOver16_67ms,
@@ -2358,17 +2531,25 @@ export class GameEngine {
         physicsMs: Number(this.lastPhysicsMs.toFixed(2)),
         physicsSubsteps: this.lastPhysicsSubsteps,
         aiMs: Number(this.raceManager.lastAiMs.toFixed(2)),
+        sceneUpdateMs: Number(this.lastSceneUpdateMs.toFixed(2)),
         renderMs: Number(this.lastRenderMs.toFixed(2)),
         audioMs: Number(this.lastAudioMs.toFixed(2)),
-        drawCalls: this.renderer.info.render.calls,
-        triangles: this.renderer.info.render.triangles,
+        drawCalls: this.lastRenderCalls,
+        triangles: this.lastRenderTriangles,
         geometries: this.renderer.info.memory.geometries,
         textures: this.renderer.info.memory.textures,
         activeEntities:
           this.raceManager.racers.length +
           this.raceManager.traffic.units.length +
           this.raceManager.pursuit.units.length,
-        gpuMs: this.lastGpuMs,
+        gpuMs: perfSnap.gpuMs,
+        gpuSupported: perfSnap.gpuSupported,
+        renderScale: Number(this.dynRes.getScale().toFixed(2)),
+        effectivePixelRatio: Number(this.effectivePixelRatio.toFixed(2)),
+        shadowMapSize: this.renderer.shadowMap.enabled
+          ? GRAPHICS_PRESETS[this.graphicsQuality].shadowMapSize
+          : 0,
+        shadowCadence: this.shadowCadence,
         jsHeapUsedMb: perfSnap.jsMemory ? perfSnap.jsMemory.usedHeapMb : null,
       },
       activeControls: {
@@ -2421,6 +2602,7 @@ export class GameEngine {
     if (this.disposed) return;
     this.disposed = true;
     this.cancelScheduledFrame();
+    this.gpuTimer.dispose();
     this.perfMonitor.dispose();
 
     window.removeEventListener('resize', this.handleResizeBound);

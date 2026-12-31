@@ -512,7 +512,9 @@ export class VehicleEffects {
     }
 
     const camQuat = camera.quaternion;
-    const scanLimit = Math.min(this.maxParticles, Math.max(this.activeBudget, this.highWaterSlot));
+    const scanLimit = this.buffersDirty
+      ? Math.min(this.maxParticles, Math.max(this.highWaterSlot, this.activeBudget))
+      : Math.min(this.maxParticles, Math.max(this.highWaterSlot, 1));
     let matrixDirty = false;
     let colorDirty = false;
     let nextHighWater = 0;

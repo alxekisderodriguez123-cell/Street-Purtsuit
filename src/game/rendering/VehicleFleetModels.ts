@@ -1294,10 +1294,12 @@ export function buildRileyDpModel(
 
   const blueStripeMat = new THREE.MeshPhysicalMaterial({
     color: visualConfig.secondaryColor ?? 0x1a86db,
-    roughness: 0.25,
+    roughness: 0.33,
     metalness: 0.22,
-    clearcoat: 0.92,
-    clearcoatRoughness: 0.1,
+    clearcoat: 0.65,
+    clearcoatRoughness: 0.20,
+    reflectivity: 0.60,
+    envMapIntensity: 0.48,
   });
   const hexMeshTex = createHoneycombGrilleTexture(6, 2);
   const hexMeshMat = new THREE.MeshStandardMaterial({

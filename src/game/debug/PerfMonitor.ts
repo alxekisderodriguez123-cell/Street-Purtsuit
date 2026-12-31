@@ -1,9 +1,11 @@
 /**
  * Lightweight, allocation-free runtime performance instrumentation (Dev + Release / Android).
  * - Uses fixed-size Float32Array ring buffers (zero per-frame heap allocations)
- * - Tracks avgFps, p50 / avg / p95 / p99 / max frame & subsystem timings
- * - Tracks >16.67 ms (60 FPS budget) and >33.33 ms (30 FPS budget) frame counts + long tasks
- * - Records initialization phase durations, WebGL memory info, and capability-guarded JS heap stats
+ * - Separates actual requestAnimationFrame interval percentiles (p50/p95/p99/max)
+ *   from CPU main-loop execution time (tick), physics, AI, sceneUpdate, and render submission
+ * - Includes async WebGL2 EXT_disjoint_timer_query_webgl2 GPU timer ring (no gl.finish / sync stalls)
+ * - Tracks >16.67 ms (60 FPS budget) and >33.33 ms (30 FPS budget) actual frame interval counts + long tasks
+ * - Records initialization phase durations, aggregated multi-pass draw calls/triangles, and JS heap stats
  * - Reserves performance.mark / performance.measure strictly for DEV builds
  */
 
@@ -35,18 +37,26 @@ export interface JsMemorySnapshot {
 
 export interface PerfSnapshot {
   avgFps: number;
+  /** Actual rAF frame interval averages & percentiles (real user-perceived pacing). */
   avgFrameMs: number;
   p50FrameMs: number;
   p95FrameMs: number;
   p99FrameMs: number;
   worstFrameMs: number;
+  /** CPU main-loop tick execution time (separate from rAF interval). */
+  avgCpuFrameMs: number;
+  p95CpuFrameMs: number;
+  worstCpuFrameMs: number;
   worstFrameSubsystem: string;
   longTaskCount: number;
   longTasksOver50ms: number;
   lastLongTaskMs: number;
   framesOver16_67ms: number;
   framesOver33_33ms: number;
+  cpuOver16_67ms: number;
   totalFramesRecorded: number;
+  gpuMs: number | null;
+  gpuSupported: boolean;
   initDurationsMs: Record<string, number>;
   lastMeasures: Record<string, number>;
   categories: Record<string, CategoryStats>;
@@ -71,6 +81,202 @@ const INIT_CATEGORY_SET = new Set<string>([
   'raceInit',
   'envSwitch',
 ]);
+
+interface DisjointTimerQueryExt {
+  readonly TIME_ELAPSED_EXT: number;
+  readonly GPU_DISJOINT_EXT: number;
+}
+
+/**
+ * Non-blocking WebGL2 EXT_disjoint_timer_query_webgl2 helper.
+ * Uses a small ring of query objects polled in subsequent frames — never stalls the pipeline.
+ */
+export class GpuTimerQuery {
+  private ext: DisjointTimerQueryExt | null = null;
+  private gl: WebGL2RenderingContext | null = null;
+  private queries: Array<WebGLQuery | null> = [];
+  private inFlight: Uint8Array;
+  private writeIdx = 0;
+  private readIdx = 0;
+  private activeQueryOpen = false;
+  private lastGpuMs: number | null = null;
+  private supported = false;
+  private readonly capacity: number;
+
+  constructor(capacity = 4) {
+    this.capacity = capacity;
+    this.inFlight = new Uint8Array(capacity);
+  }
+
+  public init(gl: WebGLRenderingContext | WebGL2RenderingContext | null | undefined): boolean {
+    this.dispose();
+    if (!gl) return false;
+    const isWebGL2 =
+      typeof WebGL2RenderingContext !== 'undefined'
+        ? gl instanceof WebGL2RenderingContext
+        : typeof (gl as WebGL2RenderingContext).createQuery === 'function';
+    if (!isWebGL2) return false;
+
+    const gl2 = gl as WebGL2RenderingContext;
+    if (
+      typeof gl2.createQuery !== 'function' ||
+      typeof gl2.beginQuery !== 'function' ||
+      typeof gl2.endQuery !== 'function' ||
+      typeof gl2.getQueryParameter !== 'function'
+    ) {
+      return false;
+    }
+
+    try {
+      const ext = gl2.getExtension('EXT_disjoint_timer_query_webgl2') as DisjointTimerQueryExt | null;
+      if (!ext) return false;
+      this.gl = gl2;
+      this.ext = ext;
+      this.queries = new Array<WebGLQuery | null>(this.capacity);
+      for (let i = 0; i < this.capacity; i++) {
+        this.queries[i] = gl2.createQuery();
+      }
+      this.inFlight.fill(0);
+      this.writeIdx = 0;
+      this.readIdx = 0;
+      this.activeQueryOpen = false;
+      this.lastGpuMs = null;
+      this.supported = true;
+      return true;
+    } catch {
+      this.dispose();
+      return false;
+    }
+  }
+
+  public isSupported(): boolean {
+    return this.supported;
+  }
+
+  public getLastMs(): number | null {
+    return this.lastGpuMs;
+  }
+
+  /** Poll previously submitted queries without blocking. */
+  public poll(): number | null {
+    if (!this.supported || !this.gl || !this.ext) return null;
+    const gl = this.gl;
+    const ext = this.ext;
+
+    let disjoint = false;
+    try {
+      disjoint = Boolean(gl.getParameter(ext.GPU_DISJOINT_EXT));
+    } catch {
+      return this.lastGpuMs;
+    }
+
+    let freshMs: number | null = null;
+    for (let step = 0; step < this.capacity; step++) {
+      if (this.inFlight[this.readIdx] === 0) break;
+      const q = this.queries[this.readIdx];
+      if (!q) {
+        this.inFlight[this.readIdx] = 0;
+        this.readIdx = (this.readIdx + 1) % this.capacity;
+        continue;
+      }
+      let available = false;
+      try {
+        available = Boolean(gl.getQueryParameter(q, gl.QUERY_RESULT_AVAILABLE));
+      } catch {
+        this.inFlight[this.readIdx] = 0;
+        this.readIdx = (this.readIdx + 1) % this.capacity;
+        break;
+      }
+      if (!available) break;
+
+      if (!disjoint) {
+        try {
+          const ns = gl.getQueryParameter(q, gl.QUERY_RESULT) as number;
+          if (typeof ns === 'number' && ns >= 0 && Number.isFinite(ns)) {
+            freshMs = ns * 1e-6;
+            this.lastGpuMs = freshMs;
+          }
+        } catch {
+          // Ignore transient query read failure
+        }
+      }
+      this.inFlight[this.readIdx] = 0;
+      this.readIdx = (this.readIdx + 1) % this.capacity;
+    }
+    return freshMs;
+  }
+
+  public beginFrame(): boolean {
+    if (!this.supported || !this.gl || !this.ext || this.activeQueryOpen) return false;
+    if (this.inFlight[this.writeIdx] !== 0) return false;
+    const q = this.queries[this.writeIdx];
+    if (!q) return false;
+    try {
+      this.gl.beginQuery(this.ext.TIME_ELAPSED_EXT, q);
+      this.activeQueryOpen = true;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public endFrame(): void {
+    if (!this.supported || !this.gl || !this.ext || !this.activeQueryOpen) return;
+    try {
+      this.gl.endQuery(this.ext.TIME_ELAPSED_EXT);
+      this.inFlight[this.writeIdx] = 1;
+      this.writeIdx = (this.writeIdx + 1) % this.capacity;
+    } catch {
+      // Context may have been lost mid-frame
+    } finally {
+      this.activeQueryOpen = false;
+    }
+  }
+
+  public reset(): void {
+    if (this.activeQueryOpen && this.gl && this.ext) {
+      try {
+        this.gl.endQuery(this.ext.TIME_ELAPSED_EXT);
+      } catch {
+        // Ignore
+      }
+    }
+    this.activeQueryOpen = false;
+    this.inFlight.fill(0);
+    this.writeIdx = 0;
+    this.readIdx = 0;
+    this.lastGpuMs = null;
+  }
+
+  public dispose(): void {
+    if (this.gl) {
+      if (this.activeQueryOpen && this.ext) {
+        try {
+          this.gl.endQuery(this.ext.TIME_ELAPSED_EXT);
+        } catch {
+          // Context may already be lost
+        }
+      }
+      for (let i = 0; i < this.queries.length; i++) {
+        const q = this.queries[i];
+        if (q && typeof this.gl.deleteQuery === 'function') {
+          try {
+            this.gl.deleteQuery(q);
+          } catch {
+            // Context may already be lost
+          }
+        }
+      }
+    }
+    this.queries = [];
+    this.inFlight.fill(0);
+    this.activeQueryOpen = false;
+    this.gl = null;
+    this.ext = null;
+    this.supported = false;
+    this.lastGpuMs = null;
+  }
+}
 
 export function sampleJsHeapMemory(): JsMemorySnapshot | null {
   if (typeof performance === 'undefined') return null;
@@ -155,13 +361,12 @@ class RollingBucket {
 
 export class PerfMonitor {
   private observer: PerformanceObserver | null = null;
-  private worstFrameMs = 0;
+  private worstCpuFrameMs = 0;
   private worstFrameSubsystem = 'none';
   private longTaskCount = 0;
   private longTasksOver50ms = 0;
   private lastLongTaskMs = 0;
-  private framesOver16_67ms = 0;
-  private framesOver33_33ms = 0;
+  private cpuOver16_67ms = 0;
   private totalFramesRecorded = 0;
   private readonly measures = new Map<string, number>();
   private readonly initTotals = new Map<string, number>();
@@ -170,6 +375,8 @@ export class PerfMonitor {
   private readonly frameIntervalBucket = new RollingBucket();
   private gpuMemory: GpuMemorySnapshot | null = null;
   private jsMemory: JsMemorySnapshot | null = null;
+  private lastGpuMs: number | null = null;
+  private gpuSupported = false;
   private lastLogTs = 0;
 
   constructor() {
@@ -250,6 +457,17 @@ export class PerfMonitor {
   public recordFrameInterval(intervalMs: number): void {
     if (intervalMs > 0.5 && intervalMs < 1000) {
       this.frameIntervalBucket.push(intervalMs);
+      this.measures.set('frameInterval', intervalMs);
+    }
+  }
+
+  public setGpuTimingState(supported: boolean, lastGpuMs: number | null): void {
+    this.gpuSupported = supported;
+    if (lastGpuMs !== null) {
+      this.lastGpuMs = lastGpuMs;
+      this.recordSample('gpuFrame', lastGpuMs);
+    } else if (!supported) {
+      this.lastGpuMs = null;
     }
   }
 
@@ -262,25 +480,22 @@ export class PerfMonitor {
     return this.jsMemory;
   }
 
-  public recordFrame(frameMs: number, dominantSubsystem: string, drawCalls: number): void {
+  public recordFrame(cpuFrameMs: number, dominantSubsystem: string, drawCalls: number): void {
     this.totalFramesRecorded += 1;
-    if (frameMs > 16.67) {
-      this.framesOver16_67ms += 1;
+    if (cpuFrameMs > 16.67) {
+      this.cpuOver16_67ms += 1;
     }
-    if (frameMs > 33.33) {
-      this.framesOver33_33ms += 1;
-    }
-    this.recordSample('mainLoop', frameMs);
-    if (frameMs > this.worstFrameMs) {
-      this.worstFrameMs = frameMs;
+    this.recordSample('mainLoop', cpuFrameMs);
+    if (cpuFrameMs > this.worstCpuFrameMs) {
+      this.worstCpuFrameMs = cpuFrameMs;
       this.worstFrameSubsystem = `${dominantSubsystem} (calls=${drawCalls})`;
     }
-    if (IS_DEV && frameMs >= 50) {
+    if (IS_DEV && cpuFrameMs >= 50) {
       const now = performance.now();
       if (now - this.lastLogTs > 500) {
         this.lastLogTs = now;
         console.warn(
-          `[Perf] Slow frame ${frameMs.toFixed(1)} ms | dominant=${dominantSubsystem} | calls=${drawCalls}`
+          `[Perf] Slow CPU frame ${cpuFrameMs.toFixed(1)} ms | dominant=${dominantSubsystem} | calls=${drawCalls}`
         );
       }
     }
@@ -305,6 +520,17 @@ export class PerfMonitor {
     });
     const mainStats = categories.mainLoop;
     const intervalStats = this.frameIntervalBucket.summarize();
+    categories.frameInterval = intervalStats;
+
+    // Report actual requestAnimationFrame interval percentiles (real pacing), NOT CPU tick time
+    const hasIntervals = intervalStats.count > 0;
+    const avgFrameMs = hasIntervals ? intervalStats.avgMs : mainStats?.avgMs ?? 0;
+    const p50FrameMs = hasIntervals ? intervalStats.p50Ms : mainStats?.p50Ms ?? 0;
+    const p95FrameMs = hasIntervals ? intervalStats.p95Ms : mainStats?.p95Ms ?? 0;
+    const p99FrameMs = hasIntervals ? intervalStats.p99Ms : mainStats?.p99Ms ?? 0;
+    const worstFrameMs = hasIntervals
+      ? intervalStats.maxMs
+      : Number(this.worstCpuFrameMs.toFixed(2));
     const avgFps =
       intervalStats.avgMs > 0.1
         ? Number((1000 / intervalStats.avgMs).toFixed(1))
@@ -314,18 +540,24 @@ export class PerfMonitor {
 
     return {
       avgFps,
-      avgFrameMs: mainStats?.avgMs ?? 0,
-      p50FrameMs: mainStats?.p50Ms ?? 0,
-      p95FrameMs: mainStats?.p95Ms ?? 0,
-      p99FrameMs: mainStats?.p99Ms ?? 0,
-      worstFrameMs: Number(this.worstFrameMs.toFixed(2)),
+      avgFrameMs,
+      p50FrameMs,
+      p95FrameMs,
+      p99FrameMs,
+      worstFrameMs,
+      avgCpuFrameMs: mainStats?.avgMs ?? 0,
+      p95CpuFrameMs: mainStats?.p95Ms ?? 0,
+      worstCpuFrameMs: Number(this.worstCpuFrameMs.toFixed(2)),
       worstFrameSubsystem: this.worstFrameSubsystem,
       longTaskCount: this.longTaskCount,
       longTasksOver50ms: this.longTasksOver50ms,
       lastLongTaskMs: Number(this.lastLongTaskMs.toFixed(2)),
-      framesOver16_67ms: this.framesOver16_67ms,
-      framesOver33_33ms: this.framesOver33_33ms,
+      framesOver16_67ms: hasIntervals ? intervalStats.overBudgetCount : this.cpuOver16_67ms,
+      framesOver33_33ms: hasIntervals ? intervalStats.over33MsCount : mainStats?.over33MsCount ?? 0,
+      cpuOver16_67ms: this.cpuOver16_67ms,
       totalFramesRecorded: this.totalFramesRecorded,
+      gpuMs: this.lastGpuMs !== null ? Number(this.lastGpuMs.toFixed(2)) : null,
+      gpuSupported: this.gpuSupported,
       initDurationsMs,
       lastMeasures: out,
       categories,
@@ -349,5 +581,6 @@ export class PerfMonitor {
     this.buckets.clear();
     this.gpuMemory = null;
     this.jsMemory = null;
+    this.lastGpuMs = null;
   }
 }

@@ -133,10 +133,12 @@ export function buildToyotaPoliceInterceptorModel(
   const hexMat = new THREE.MeshStandardMaterial({ map: hexTex, roughness: 0.55, metalness: 0.32 });
   const whitePaintMat = new THREE.MeshPhysicalMaterial({
     color: visualConfig.secondaryColor ?? 0xf1f5f9,
-    roughness: 0.20,
-    metalness: 0.16,
-    clearcoat: 0.92,
-    clearcoatRoughness: 0.08,
+    roughness: 0.33,
+    metalness: 0.22,
+    clearcoat: 0.64,
+    clearcoatRoughness: 0.20,
+    reflectivity: 0.58,
+    envMapIntensity: 0.46,
   });
   const doorMat = new THREE.MeshStandardMaterial({ map: livery.doorPanelMap, roughness: 0.28, metalness: 0.12 });
   const hoodDecalMat = new THREE.MeshStandardMaterial({ map: livery.hoodTextMap, roughness: 0.32, metalness: 0.15 });
@@ -422,9 +424,12 @@ export function buildPoliceSportsCarModel(
   const hexMat = new THREE.MeshStandardMaterial({ map: hexTex, roughness: 0.52, metalness: 0.35 });
   const whiteMat = new THREE.MeshPhysicalMaterial({
     color: visualConfig.secondaryColor ?? 0xf8fafc,
-    roughness: 0.18,
-    metalness: 0.18,
-    clearcoat: 0.94,
+    roughness: 0.32,
+    metalness: 0.22,
+    clearcoat: 0.66,
+    clearcoatRoughness: 0.19,
+    reflectivity: 0.58,
+    envMapIntensity: 0.48,
   });
   const doorMat = new THREE.MeshStandardMaterial({ map: livery.sportsDoorMap, roughness: 0.28, metalness: 0.12 });
   const hoodMat = new THREE.MeshStandardMaterial({ map: livery.hoodTextMap, roughness: 0.30, metalness: 0.14 });

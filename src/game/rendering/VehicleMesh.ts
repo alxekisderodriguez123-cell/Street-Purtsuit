@@ -346,6 +346,7 @@ export class VehicleMesh {
   private readonly headlightMountPos: { x: number; y: number; z: number };
   private readonly hullHeight: number;
   private bodyPaintMatRef: THREE.MeshPhysicalMaterial | null = null;
+  private baseClearcoat = 0.7;
   private lastCharFactor = -1;
   private readonly basePaintColor = new THREE.Color();
   private readonly charredPaintColor = new THREE.Color(0x1f1916);
@@ -355,6 +356,7 @@ export class VehicleMesh {
   private envTailGlowScale = 1.0;
   private beamMode: 'low' | 'high' = 'low';
   private dualHeadlights = true;
+  private dynamicLightMode: 'dual' | 'single' | 'off' = 'dual';
   public readonly lightbarMount: THREE.Group | null;
   private policeLightbar: PoliceLightbarRig | null = null;
   private officerRig: PoliceOfficerRig | null = null;
@@ -405,14 +407,15 @@ export class VehicleMesh {
         : 1.24;
 
     // 1. Calibrated automotive PBR materials driven by reusable VehicleVisualConfig
+    this.baseClearcoat = visualConfig.clearcoat;
     const bodyPaintMat = new THREE.MeshPhysicalMaterial({
       color: visualConfig.paintColor,
       roughness: visualConfig.paintRoughness,
       metalness: visualConfig.paintMetalness,
       clearcoat: visualConfig.clearcoat,
-      clearcoatRoughness: 0.08,
-      reflectivity: 1.0,
-      envMapIntensity: 0.78,
+      clearcoatRoughness: visualConfig.clearcoatRoughness,
+      reflectivity: 0.62,
+      envMapIntensity: visualConfig.envMapIntensity,
     });
     this.bodyPaintMatRef = bodyPaintMat;
     this.basePaintColor.copy(bodyPaintMat.color);
@@ -1789,13 +1792,16 @@ export class VehicleMesh {
 
   /**
    * Scales real headlight SpotLights and rear bounce PointLight for Android GPU budgets:
-   * - dual=true (MEDIA/ALTA): twin stereo left/right beams + tight localized rear red PointLight
-   * - dual=false (BAJA): single centered wider beam halving fragment light cost
+   * - 'dual': twin stereo left/right beams + tight localized rear red PointLight (player on MEDIA/ALTA)
+   * - 'single': single centered wider beam halving fragment light cost (player LOW / nearest rival or police)
+   * - 'off': keeps emissive lenses & volumetric cone visible with 0 real-time dynamic lights (distant CPU/police)
    */
-  public setHeadlightMode(dual: boolean): void {
-    this.dualHeadlights = dual;
+  public setDynamicLightMode(mode: 'dual' | 'single' | 'off'): void {
+    if (this.dynamicLightMode === mode) return;
+    this.dynamicLightMode = mode;
+    this.dualHeadlights = mode === 'dual';
     const hp = this.headlightMountPos;
-    if (dual) {
+    if (mode === 'dual') {
       this.headlightLeft.position.set(-hp.x, hp.y, hp.z);
       this.headlightLeft.color.setHex(this.headlightColorHex);
       this.headlightLeft.visible = true;
@@ -1803,13 +1809,21 @@ export class VehicleMesh {
       this.headlightRight.color.setHex(this.headlightColorHex);
       this.headlightRight.visible = true;
       this.tailPointLight.visible = true;
-    } else {
+    } else if (mode === 'single') {
       this.headlightLeft.position.set(0, hp.y + 0.02, hp.z);
       this.headlightLeft.color.setHex(this.headlightColorHex);
       this.headlightLeft.visible = true;
       this.headlightRight.visible = false;
       this.tailPointLight.visible = false;
+    } else {
+      this.headlightLeft.visible = false;
+      this.headlightRight.visible = false;
+      this.tailPointLight.visible = false;
     }
+  }
+
+  public setHeadlightMode(dual: boolean): void {
+    this.setDynamicLightMode(dual ? 'dual' : 'single');
   }
 
   /**
@@ -1915,7 +1929,7 @@ export class VehicleMesh {
         this.lastCharFactor = charFactor;
         this.tmpPaintColor.copy(this.basePaintColor).lerp(this.charredPaintColor, charFactor);
         this.bodyPaintMatRef.color.copy(this.tmpPaintColor);
-        this.bodyPaintMatRef.clearcoat = THREE.MathUtils.lerp(1.0, 0.16, charFactor);
+        this.bodyPaintMatRef.clearcoat = THREE.MathUtils.lerp(this.baseClearcoat, 0.14, charFactor);
       }
     }
 
@@ -1945,28 +1959,30 @@ export class VehicleMesh {
     const targetHaze = envOn ? (isHigh ? 0.032 : 0.018) * uprightFactor * envMult * lightDamageLeft : 0;
 
     const beamLambda = 9.5;
-    this.headlightLeft.angle = THREE.MathUtils.damp(this.headlightLeft.angle, targetAngle, beamLambda, safeDt);
-    this.headlightLeft.penumbra = THREE.MathUtils.damp(this.headlightLeft.penumbra, targetPenumbra, beamLambda, safeDt);
-    this.headlightLeft.distance = THREE.MathUtils.damp(this.headlightLeft.distance, targetDist, beamLambda, safeDt);
-    this.headlightLeft.decay = THREE.MathUtils.damp(this.headlightLeft.decay, targetDecay, beamLambda, safeDt);
-    this.headlightLeft.intensity = THREE.MathUtils.damp(this.headlightLeft.intensity, baseIntensity * lightDamageLeft, beamLambda, safeDt);
-    this.headlightTargetLeft.position.x = THREE.MathUtils.damp(
-      this.headlightTargetLeft.position.x,
-      this.dualHeadlights ? -0.55 : 0,
-      beamLambda,
-      safeDt
-    );
-    this.headlightTargetLeft.position.y = THREE.MathUtils.damp(this.headlightTargetLeft.position.y, targetY, beamLambda, safeDt);
-    this.headlightTargetLeft.position.z = THREE.MathUtils.damp(this.headlightTargetLeft.position.z, targetZ, beamLambda, safeDt);
+    if (this.dynamicLightMode !== 'off') {
+      this.headlightLeft.angle = THREE.MathUtils.damp(this.headlightLeft.angle, targetAngle, beamLambda, safeDt);
+      this.headlightLeft.penumbra = THREE.MathUtils.damp(this.headlightLeft.penumbra, targetPenumbra, beamLambda, safeDt);
+      this.headlightLeft.distance = THREE.MathUtils.damp(this.headlightLeft.distance, targetDist, beamLambda, safeDt);
+      this.headlightLeft.decay = THREE.MathUtils.damp(this.headlightLeft.decay, targetDecay, beamLambda, safeDt);
+      this.headlightLeft.intensity = THREE.MathUtils.damp(this.headlightLeft.intensity, baseIntensity * lightDamageLeft, beamLambda, safeDt);
+      this.headlightTargetLeft.position.x = THREE.MathUtils.damp(
+        this.headlightTargetLeft.position.x,
+        this.dualHeadlights ? -0.55 : 0,
+        beamLambda,
+        safeDt
+      );
+      this.headlightTargetLeft.position.y = THREE.MathUtils.damp(this.headlightTargetLeft.position.y, targetY, beamLambda, safeDt);
+      this.headlightTargetLeft.position.z = THREE.MathUtils.damp(this.headlightTargetLeft.position.z, targetZ, beamLambda, safeDt);
 
-    if (this.dualHeadlights) {
-      this.headlightRight.angle = this.headlightLeft.angle;
-      this.headlightRight.penumbra = this.headlightLeft.penumbra;
-      this.headlightRight.distance = this.headlightLeft.distance;
-      this.headlightRight.decay = this.headlightLeft.decay;
-      this.headlightRight.intensity = THREE.MathUtils.damp(this.headlightRight.intensity, baseIntensity * lightDamageRight, beamLambda, safeDt);
-      this.headlightTargetRight.position.y = this.headlightTargetLeft.position.y;
-      this.headlightTargetRight.position.z = this.headlightTargetLeft.position.z;
+      if (this.dualHeadlights) {
+        this.headlightRight.angle = this.headlightLeft.angle;
+        this.headlightRight.penumbra = this.headlightLeft.penumbra;
+        this.headlightRight.distance = this.headlightLeft.distance;
+        this.headlightRight.decay = this.headlightLeft.decay;
+        this.headlightRight.intensity = THREE.MathUtils.damp(this.headlightRight.intensity, baseIntensity * lightDamageRight, beamLambda, safeDt);
+        this.headlightTargetRight.position.y = this.headlightTargetLeft.position.y;
+        this.headlightTargetRight.position.z = this.headlightTargetLeft.position.z;
+      }
     }
 
     this.headlightLedMat.emissiveIntensity = THREE.MathUtils.damp(
@@ -2077,7 +2093,7 @@ export class VehicleMesh {
     this.bodyGroup.rotation.set(0, 0, 0);
     if (this.bodyPaintMatRef) {
       this.bodyPaintMatRef.color.copy(this.basePaintColor);
-      this.bodyPaintMatRef.clearcoat = 1.0;
+      this.bodyPaintMatRef.clearcoat = this.baseClearcoat;
       this.lastCharFactor = 0;
     }
     this.contactShadow.scale.set(1, 1, 1);
