@@ -26,8 +26,9 @@ interface ObbHit {
   contactZ: number;
 }
 
-// Reusable scratch struct for zero-GC mobile collision checks
+// Reusable scratch struct & broad-phase radius buffer for zero-GC mobile collision checks
 const _hit: ObbHit = { nx: 0, nz: 0, penetration: 0, contactX: 0, contactZ: 0 };
+let _broadRadii = new Float32Array(32);
 
 function supportRadius(axX: number, axZ: number, rx: number, rz: number, fx: number, fz: number, hw: number, hl: number): number {
   return Math.abs(axX * rx + axZ * rz) * hw + Math.abs(axX * fx + axZ * fz) * hl;
@@ -157,13 +158,22 @@ export function resolveVehiclePairCollisions(
 ): void {
   if (outEvents) outEvents.length = 0;
   const n = bodies.length;
+  if (n < 2) return;
+
+  if (_broadRadii.length < n) {
+    _broadRadii = new Float32Array(Math.max(n, _broadRadii.length * 2));
+  }
+  for (let i = 0; i < n; i++) {
+    const col = bodies[i].spec.collision;
+    _broadRadii[i] = Math.hypot(col.halfWidthM, col.halfLengthM);
+  }
 
   for (let i = 0; i < n; i++) {
     const a = bodies[i];
     const sa = a.physics.state;
     const aHw = a.spec.collision.halfWidthM;
     const aHl = a.spec.collision.halfLengthM;
-    const broadA = Math.hypot(aHw, aHl);
+    const broadA = _broadRadii[i];
     const massA = Math.max(250, a.spec.collision.massKg);
     const invMassA = 1 / massA;
     const invIA = 1 / Math.max(450, a.physics.config.yawInertia);
@@ -171,15 +181,15 @@ export function resolveVehiclePairCollisions(
     for (let j = i + 1; j < n; j++) {
       const b = bodies[j];
       const sb = b.physics.state;
-      const bHw = b.spec.collision.halfWidthM;
-      const bHl = b.spec.collision.halfLengthM;
-      const broadB = Math.hypot(bHw, bHl);
 
       // Cheap circular broad-phase reject before OBB SAT
       const dx = sb.x - sa.x;
       const dz = sb.z - sa.z;
-      const maxBroad = broadA + broadB + 0.08;
+      const maxBroad = broadA + _broadRadii[j] + 0.08;
       if (dx * dx + dz * dz >= maxBroad * maxBroad) continue;
+
+      const bHw = b.spec.collision.halfWidthM;
+      const bHl = b.spec.collision.halfLengthM;
 
       if (
         !testObbOverlap(

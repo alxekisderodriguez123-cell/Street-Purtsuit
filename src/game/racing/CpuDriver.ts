@@ -53,6 +53,7 @@ export class CpuDriver {
   private stuckTimer = 0;
   private reverseEscapeTimer = 0;
   private variationPhase = 0;
+  private cachedSafeCornerSpeed = 120;
   private readonly cachedAvoidance: AvoidanceDecision = {
     recommendedLaneOffsetM: 0,
     speedCapMs: 80,
@@ -95,6 +96,7 @@ export class CpuDriver {
     this.recoveryTimer = 0;
     this.stuckTimer = 0;
     this.reverseEscapeTimer = 0;
+    this.cachedSafeCornerSpeed = 120;
     this.cachedAvoidance.recommendedLaneOffsetM = 0;
     this.cachedAvoidance.speedCapMs = 80;
     this.cachedAvoidance.riskLevel = 0;
@@ -116,15 +118,26 @@ export class CpuDriver {
     obstacles: readonly ObstacleSnapshot[],
     myDistanceAlong: number,
     myHalfWidth = 1.02,
-    myHalfLength = 2.30
+    myHalfLength = 2.30,
+    cachedLateralOffset?: number,
+    cachedRoadHalfWidth?: number
   ): VehicleInput {
     const safeDt = Math.min(0.05, Math.max(0.001, dt));
     const p = this.personality;
     const prm = this.params;
     this.variationPhase += safeDt * 0.55;
 
-    const progress = track.getProgressInfo(state.x, state.z, trackHint);
-    const maxSafeLat = Math.max(2.6, progress.halfWidth - myHalfWidth - 1.25);
+    let myLatOffset: number;
+    let roadHalfWidth: number;
+    if (cachedLateralOffset !== undefined && cachedRoadHalfWidth !== undefined && cachedRoadHalfWidth > 0) {
+      myLatOffset = cachedLateralOffset;
+      roadHalfWidth = cachedRoadHalfWidth;
+    } else {
+      const progress = track.getProgressInfo(state.x, state.z, trackHint);
+      myLatOffset = progress.lateralOffset;
+      roadHalfWidth = progress.halfWidth;
+    }
+    const maxSafeLat = Math.max(2.6, roadHalfWidth - myHalfWidth - 1.25);
 
     // 0. Spin / barrier stuck detection & active unstick recovery (no teleport!)
     if (state.speed < 2.2 && this.recoveryTimer <= 0 && this.reverseEscapeTimer <= 0) {
@@ -139,7 +152,7 @@ export class CpuDriver {
 
     if (this.reverseEscapeTimer > 0) {
       this.reverseEscapeTimer = Math.max(0, this.reverseEscapeTimer - safeDt);
-      const centerTurn = clamp(progress.lateralOffset * 0.25, -0.8, 0.8);
+      const centerTurn = clamp(myLatOffset * 0.25, -0.8, 0.8);
       this.outInput.steer = centerTurn;
       this.outInput.throttle = 0;
       this.outInput.brake = 0.72;
@@ -209,7 +222,7 @@ export class CpuDriver {
           vz: state.vz,
           speedMs,
           distanceAlong: myDistanceAlong,
-          lateralOffset: progress.lateralOffset,
+          lateralOffset: myLatOffset,
           halfWidth: myHalfWidth,
           halfLength: myHalfLength,
           maxSafeLat,
@@ -223,6 +236,30 @@ export class CpuDriver {
         },
         this.cachedAvoidance
       );
+
+      // Throttled 7-sample predictive corner braking scan (~22 Hz instead of every 120 Hz substep)
+      let maxCurvAhead = 0;
+      let peakCurvDist = 100;
+      const brakeLookDist = clamp(24 + (speedMs * speedMs) / (17.5 * prm.brakingResponse), 24, 145);
+      for (let s = 1; s <= 7; s++) {
+        const sampleDist = (brakeLookDist * s) / 7;
+        const samplePt = track.getPointAtDistance(myDistanceAlong + sampleDist);
+        const absC = Math.abs(samplePt.curvature);
+        if (absC > maxCurvAhead) {
+          maxCurvAhead = absC;
+          peakCurvDist = sampleDist;
+        }
+      }
+      const effectiveCornerG = 7.4 * prm.corneringSpeed * p.cornerSpeedFactor;
+      const rawCornerLimit =
+        maxCurvAhead > 0.0012
+          ? Math.sqrt(effectiveCornerG / Math.max(0.0013, maxCurvAhead))
+          : maxForwardSpeedMs;
+      const brakeMargin = clamp(peakCurvDist / Math.max(22, brakeLookDist), 0.18, 1.0);
+      this.cachedSafeCornerSpeed =
+        rawCornerLimit < maxForwardSpeedMs
+          ? rawCornerLimit + (maxForwardSpeedMs - rawCornerLimit) * Math.max(0, brakeMargin - 0.72) * 0.38
+          : maxForwardSpeedMs;
 
       const recLane = this.cachedAvoidance.recommendedLaneOffsetM;
       // Commit to lane shift smoothly to prevent zigzag oscillation
@@ -250,9 +287,9 @@ export class CpuDriver {
 
     // Barrier safety pull-in weighted by collisionAvoidance
     const wallThreshold = maxSafeLat * 0.92;
-    if (Math.abs(progress.lateralOffset) > wallThreshold) {
+    if (Math.abs(myLatOffset) > wallThreshold) {
       this.activeLaneOffsetM = clamp(
-        progress.lateralOffset > 0 ? Math.min(this.activeLaneOffsetM, maxSafeLat * 0.45) : Math.max(this.activeLaneOffsetM, -maxSafeLat * 0.45),
+        myLatOffset > 0 ? Math.min(this.activeLaneOffsetM, maxSafeLat * 0.45) : Math.max(this.activeLaneOffsetM, -maxSafeLat * 0.45),
         -maxSafeLat * 0.65,
         maxSafeLat * 0.65
       );
@@ -285,31 +322,8 @@ export class CpuDriver {
     const maxSteerDelta = (this.cachedAvoidance.riskLevel > 0.6 ? 4.8 : 3.4) * safeDt;
     this.smoothedSteer += clamp(desiredSteer - this.smoothedSteer, -maxSteerDelta, maxSteerDelta);
 
-    // 4. Predictive multi-point braking & cornering speed profile
-    let maxCurvAhead = 0;
-    let peakCurvDist = 100;
-    const brakeLookDist = clamp(24 + (speedMs * speedMs) / (17.5 * prm.brakingResponse), 24, 145);
-    for (let s = 1; s <= 7; s++) {
-      const sampleDist = (brakeLookDist * s) / 7;
-      const samplePt = track.getPointAtDistance(myDistanceAlong + sampleDist);
-      const absC = Math.abs(samplePt.curvature);
-      if (absC > maxCurvAhead) {
-        maxCurvAhead = absC;
-        peakCurvDist = sampleDist;
-      }
-    }
-
-    const effectiveCornerG = 7.4 * prm.corneringSpeed * p.cornerSpeedFactor;
-    const rawCornerLimit =
-      maxCurvAhead > 0.0012
-        ? Math.sqrt(effectiveCornerG / Math.max(0.0013, maxCurvAhead))
-        : maxForwardSpeedMs;
-
-    const brakeMargin = clamp(peakCurvDist / Math.max(22, brakeLookDist), 0.18, 1.0);
-    const safeCornerSpeed =
-      rawCornerLimit < maxForwardSpeedMs
-        ? rawCornerLimit + (maxForwardSpeedMs - rawCornerLimit) * Math.max(0, brakeMargin - 0.72) * 0.38
-        : maxForwardSpeedMs;
+    // 4. Predictive multi-point braking & cornering speed profile (cached at ~22 Hz)
+    const safeCornerSpeed = Math.min(this.cachedSafeCornerSpeed, maxForwardSpeedMs);
 
     // Subtle organic variation (+/- 1.5%) without rubberbanding or speed cheating
     const dynamicVariation = 1 + this.paceSeedOffset + Math.sin(this.variationPhase) * 0.012;
@@ -333,7 +347,7 @@ export class CpuDriver {
     }
 
     let targetSpeedMs = this.smoothedTargetSpeed;
-    if (Math.abs(progress.lateralOffset) > progress.halfWidth - 1.5) {
+    if (Math.abs(myLatOffset) > roadHalfWidth - 1.5) {
       targetSpeedMs *= 0.76;
     }
     if (this.recoveryTimer > 0) {

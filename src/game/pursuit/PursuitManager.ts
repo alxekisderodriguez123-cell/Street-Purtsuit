@@ -32,6 +32,7 @@ export interface PoliceUnitEntity {
   targetId: string;
   distanceAlong: number;
   lateralOffset: number;
+  halfWidth: number;
   roadY: number;
   roadSlope: number;
   surface: SurfaceProperties;
@@ -89,7 +90,20 @@ export class PursuitManager {
   private nextUnitSeq = 1;
   private seededInitialWave = false;
   private readonly targetBodies: ProjectileTargetBody[] = [];
+  private readonly targetBodyPool: Array<{
+    id: string;
+    physics: VehiclePhysics;
+    halfW: number;
+    halfL: number;
+  }> = [];
   private readonly targetCountsMap = new Map<string, number>();
+
+  private findPlayer(racers: readonly RacerEntity[]): RacerEntity {
+    for (let i = 0; i < racers.length; i++) {
+      if (racers[i].isPlayer) return racers[i];
+    }
+    return racers[0];
+  }
 
   constructor(track: TrackLayout, difficulty: RaceDifficulty = 'normal') {
     this.track = track;
@@ -135,7 +149,7 @@ export class PursuitManager {
     this.underFireTimer = Math.max(0, this.underFireTimer - safeDt);
 
     if (racers.length === 0) return;
-    const player = racers.find((r) => r.isPlayer) ?? racers[0];
+    const player = this.findPlayer(racers);
 
     // Hold pursuit dormant during start countdown & initial launch sprint
     if (!this.active) {
@@ -209,6 +223,7 @@ export class PursuitManager {
         policeLatOffset: u.lateralOffset,
         policeHalfWidth: u.spec.collision.halfWidthM,
         policeHalfLength: u.spec.collision.halfLengthM,
+        policeHalfWidthRoad: u.halfWidth,
         maxSpeedMs: u.spec.physics.maxForwardSpeedMs,
         targetId: target.id,
         targetState: ts,
@@ -235,6 +250,7 @@ export class PursuitManager {
       const uPost = this.track.getProgressInfo(u.physics.state.x, u.physics.state.z, u.trackHint);
       u.distanceAlong = uPost.distanceAlong;
       u.lateralOffset = uPost.lateralOffset;
+      u.halfWidth = uPost.halfWidth;
       u.roadY = uPost.roadY;
       u.roadSlope = uPost.roadSlope;
       u.surface = uPost.surface;
@@ -289,7 +305,7 @@ export class PursuitManager {
     if (!this.active || racers.length === 0) return;
 
     const safeDt = Math.min(0.05, Math.max(0.0001, dt));
-    const player = racers.find((r) => r.isPlayer) ?? racers[0];
+    const player = this.findPlayer(racers);
     const ps = player.physics.state;
 
     // 1. Check overturned/destroyed police vehicles -> award takedown + explosion + persist wreck 10s
@@ -332,17 +348,27 @@ export class PursuitManager {
       }
     }
 
-    // 2. Step pooled projectiles against ALL active race competitors (player + CPUs)
-    this.targetBodies.length = 0;
+    // 2. Step pooled projectiles against ALL active race competitors (player + CPUs, zero GC alloc)
     for (let i = 0; i < racers.length; i++) {
       const r = racers[i];
-      this.targetBodies.push({
-        id: r.id,
-        physics: r.physics,
-        halfW: r.spec.collision.halfWidthM,
-        halfL: r.spec.collision.halfLengthM,
-      });
+      let slot = this.targetBodyPool[i];
+      if (!slot) {
+        slot = {
+          id: r.id,
+          physics: r.physics,
+          halfW: r.spec.collision.halfWidthM,
+          halfL: r.spec.collision.halfLengthM,
+        };
+        this.targetBodyPool.push(slot);
+      } else {
+        slot.id = r.id;
+        slot.physics = r.physics;
+        slot.halfW = r.spec.collision.halfWidthM;
+        slot.halfL = r.spec.collision.halfLengthM;
+      }
+      this.targetBodies[i] = slot;
     }
+    this.targetBodies.length = racers.length;
     this.projectiles.step(safeDt, this.targetBodies);
     for (let i = 0; i < this.projectiles.recentHits.length; i++) {
       this.frameBulletHits.push(this.projectiles.recentHits[i]);
@@ -406,13 +432,12 @@ export class PursuitManager {
 
     // Reassign if current target is disabled, finished, or drifted >190m away while another racer is closer
     const us = unit.physics.state;
-    if (
-      currentTarget &&
-      !currentTarget.finished &&
-      !currentTarget.physics.state.isDestroyed &&
-      Math.hypot(currentTarget.physics.state.x - us.x, currentTarget.physics.state.z - us.z) < 190
-    ) {
-      return currentTarget;
+    if (currentTarget && !currentTarget.finished && !currentTarget.physics.state.isDestroyed) {
+      const cdx = currentTarget.physics.state.x - us.x;
+      const cdz = currentTarget.physics.state.z - us.z;
+      if (cdx * cdx + cdz * cdz < 190 * 190) {
+        return currentTarget;
+      }
     }
 
     // Pick closest active unfinished competitor within visual/tactical window
@@ -524,6 +549,7 @@ export class PursuitManager {
       targetId: target.id,
       distanceAlong: info.distanceAlong,
       lateralOffset: info.lateralOffset,
+      halfWidth: info.halfWidth,
       roadY: info.roadY,
       roadSlope: info.roadSlope,
       surface: info.surface,

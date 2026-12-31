@@ -30,6 +30,19 @@ interface WheelRig {
   spinGroup: THREE.Group;
 }
 
+export interface RenderPoseOverride {
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  rollAngle: number;
+  pitchFlipAngle: number;
+  heave: number;
+  pitch: number;
+  roll: number;
+  bounceY: number;
+}
+
 const _skidDummy = new THREE.Object3D();
 const _skidWorldPos = new THREE.Vector3();
 
@@ -333,6 +346,7 @@ export class VehicleMesh {
   private readonly headlightMountPos: { x: number; y: number; z: number };
   private readonly hullHeight: number;
   private bodyPaintMatRef: THREE.MeshPhysicalMaterial | null = null;
+  private lastCharFactor = -1;
   private readonly basePaintColor = new THREE.Color();
   private readonly charredPaintColor = new THREE.Color(0x1f1916);
   private readonly tmpPaintColor = new THREE.Color();
@@ -848,29 +862,56 @@ export class VehicleMesh {
     this.bodyGroup.add(buttressL, buttressR);
     this.disposables.push(buttressGeoL, buttressGeoR);
 
-    // Recessed vented mid-engine decklid between the buttresses
-    const engineWellGeo = new THREE.BoxGeometry(0.92, 0.05, 1.06);
+    // Framed vented mid-engine decklid between the buttresses w/ painted surround & intake plenum
+    const engineWellGeo = buildBeveledAeroShape(
+      [
+        [-0.48, -0.52],
+        [0.48, -0.52],
+        [0.40, 0.52],
+        [-0.40, 0.52],
+      ],
+      0.04,
+      0.008,
+      0.008
+    );
+    engineWellGeo.rotateX(Math.PI * 0.5);
     const engineWell = new THREE.Mesh(engineWellGeo, glossBlackMat);
-    engineWell.position.set(0, 0.49, 1.28);
+    engineWell.position.set(0, 0.495, 1.32);
     this.bodyGroup.add(engineWell);
 
-    const railGeo = new THREE.CylinderGeometry(0.025, 0.025, 0.88, 8);
+    const plenumGeo = new THREE.BoxGeometry(0.18, 0.036, 0.72);
+    const plenum = new THREE.Mesh(plenumGeo, carbonMat);
+    plenum.position.set(0, 0.518, 1.24);
+    this.bodyGroup.add(plenum);
+
+    const railGeo = new THREE.CylinderGeometry(0.024, 0.024, 0.84, 8);
     railGeo.rotateX(Math.PI * 0.5);
-    [-0.18, 0.18].forEach((rx) => {
+    [-0.16, 0.16].forEach((rx) => {
       const intake = new THREE.Mesh(railGeo, brushedTitaniumMat);
-      intake.position.set(rx, 0.515, 1.25);
+      intake.position.set(rx, 0.52, 1.25);
       this.bodyGroup.add(intake);
     });
-    const ventSlatGeo = new THREE.BoxGeometry(0.32, 0.022, 0.06);
-    [-0.32, 0.32].forEach((vx) => {
+    const ventSlatGeo = buildBeveledAeroShape(
+      [
+        [-0.15, -0.024],
+        [0.15, -0.024],
+        [0.14, 0.024],
+        [-0.14, 0.024],
+      ],
+      0.016,
+      0.003,
+      0.003
+    );
+    ventSlatGeo.rotateX(Math.PI * 0.5);
+    [-0.31, 0.31].forEach((vx) => {
       for (let k = 0; k < 5; k++) {
         const slat = new THREE.Mesh(ventSlatGeo, carbonMat);
-        slat.position.set(vx, 0.525, 0.95 + k * 0.16);
-        slat.rotation.x = -0.25;
+        slat.position.set(vx, 0.528, 0.96 + k * 0.16);
+        slat.rotation.x = -0.24;
         this.bodyGroup.add(slat);
       }
     });
-    this.disposables.push(engineWellGeo, railGeo, ventSlatGeo);
+    this.disposables.push(engineWellGeo, plenumGeo, railGeo, ventSlatGeo);
 
     // --- 4. Aerodynamic Carbon Underbody, Side Skirts, Intakes & Beveled Splitter ---
     const hexTex = createHoneycombGrilleTexture(7, 2);
@@ -1216,22 +1257,58 @@ export class VehicleMesh {
     });
     this.disposables.push(stalkGeo, mirrorCapGeo);
 
-    // --- 6. HERO REAR FASCIA (Recessed Crescent LED Taillights + 6-Fin Diffuser + Dual Trapezoid Exhausts) ---
-    // Gloss dark rear upper fascia recess band sweeping edge to edge
-    const fasciaBandGeo = new THREE.BoxGeometry(1.76, 0.24, 0.14);
-    const fasciaBand = new THREE.Mesh(fasciaBandGeo, glossBlackMat);
-    fasciaBand.position.set(0, 0.30, 2.21);
+    // --- 6. HERO REAR FASCIA (Contoured Recessed Mesh + Crescent LED Taillights + Swept 6-Fin Diffuser) ---
+    // Contoured beveled dark rear honeycomb recess band sweeping edge to edge (Apex GT-8 sheet)
+    const fasciaBandGeo = buildBeveledAeroShape(
+      [
+        [-0.90, -0.115],
+        [0.90, -0.115],
+        [0.84, 0.125],
+        [-0.84, 0.125],
+      ],
+      0.11,
+      0.010,
+      0.008
+    );
+    const fasciaBand = new THREE.Mesh(fasciaBandGeo, hexMeshMat);
+    fasciaBand.position.set(0, 0.305, 2.215);
     this.bodyGroup.add(fasciaBand);
 
-    // Recessed license plate pocket
-    const platePocketGeo = new THREE.BoxGeometry(0.68, 0.19, 0.10);
+    // Sculpted upper rear bumper painted bridge capping the rear recess cleanly
+    const rearBridgeGeo = buildBeveledAeroShape(
+      [
+        [-0.88, -0.022],
+        [0.88, -0.022],
+        [0.80, 0.036],
+        [-0.80, 0.036],
+      ],
+      0.09,
+      0.010,
+      0.008
+    );
+    const rearBridge = new THREE.Mesh(rearBridgeGeo, bodyPaintMat);
+    rearBridge.position.set(0, 0.435, 2.22);
+    this.bodyGroup.add(rearBridge);
+
+    // Framed beveled license plate pocket
+    const platePocketGeo = buildBeveledAeroShape(
+      [
+        [-0.34, -0.095],
+        [0.34, -0.095],
+        [0.31, 0.095],
+        [-0.31, 0.095],
+      ],
+      0.08,
+      0.008,
+      0.008
+    );
     const platePocket = new THREE.Mesh(platePocketGeo, glossBlackMat);
-    platePocket.position.set(0, 0.16, 2.23);
+    platePocket.position.set(0, 0.16, 2.235);
     const plateGeo = new THREE.PlaneGeometry(0.50, 0.13);
     const plateMesh = new THREE.Mesh(plateGeo, plateMat);
-    plateMesh.position.set(0, 0.16, 2.285);
+    plateMesh.position.set(0, 0.16, 2.286);
     this.bodyGroup.add(platePocket, plateMesh);
-    this.disposables.push(fasciaBandGeo, platePocketGeo, plateGeo);
+    this.disposables.push(fasciaBandGeo, rearBridgeGeo, platePocketGeo, plateGeo);
 
     // Signature curved-blade LED taillight assemblies + translucent red outer optical lenses
     const ledDotGeo = new THREE.SphereGeometry(0.015, 8, 8);
@@ -1325,23 +1402,55 @@ export class VehicleMesh {
     });
     this.disposables.push(centerBrakeGeo, revGeo);
 
-    // Aggressive multi-channel sculpted carbon rear diffuser + 6 deep vertical aero fins
-    const diffBackGeo = new THREE.BoxGeometry(1.70, 0.28, 0.22);
+    // Aggressive multi-channel sculpted carbon rear diffuser + 6 swept beveled vertical aero fins
+    const diffBackGeo = buildBeveledAeroShape(
+      [
+        [-0.86, -0.14],
+        [0.86, -0.14],
+        [0.80, 0.13],
+        [-0.80, 0.13],
+      ],
+      0.20,
+      0.012,
+      0.010
+    );
     const diffBack = new THREE.Mesh(diffBackGeo, trimMat);
-    diffBack.position.set(0, -0.04, 2.15);
+    diffBack.position.set(0, -0.045, 2.155);
     this.bodyGroup.add(diffBack);
 
-    const diffBaseGeo = new THREE.BoxGeometry(1.68, 0.055, 0.32);
+    const diffBaseGeo = buildBeveledAeroShape(
+      [
+        [-0.85, -0.16],
+        [0.85, -0.16],
+        [0.78, 0.14],
+        [-0.78, 0.14],
+      ],
+      0.045,
+      0.008,
+      0.008
+    );
+    diffBaseGeo.rotateX(Math.PI * 0.5);
     const diffBase = new THREE.Mesh(diffBaseGeo, carbonMat);
-    diffBase.position.set(0, -0.19, 2.14);
-    diffBase.rotation.x = -0.12;
+    diffBase.position.set(0, -0.19, 2.145);
+    diffBase.rotation.x = -0.14;
     this.bodyGroup.add(diffBase);
 
-    const finGeo = new THREE.BoxGeometry(0.032, 0.24, 0.34);
+    const finGeo = buildBeveledAeroShape(
+      [
+        [-0.17, -0.12],
+        [0.16, -0.14],
+        [0.12, 0.12],
+        [-0.13, 0.11],
+      ],
+      0.028,
+      0.005,
+      0.005
+    );
+    finGeo.rotateY(Math.PI * 0.5);
     [-0.70, -0.44, -0.16, 0.16, 0.44, 0.70].forEach((fx) => {
       const fin = new THREE.Mesh(finGeo, carbonMat);
-      fin.position.set(fx, -0.08, 2.16);
-      fin.rotation.x = -0.22;
+      fin.position.set(fx, -0.08, 2.17);
+      fin.rotation.x = -0.14;
       this.bodyGroup.add(fin);
     });
 
@@ -1384,20 +1493,42 @@ export class VehicleMesh {
       wingMesh.castShadow = true;
       this.bodyGroup.add(wingMesh);
 
-      const endplateGeo = new THREE.BoxGeometry(0.028, 0.17, 0.36);
+      const endplateGeo = buildBeveledAeroShape(
+        [
+          [-0.20, -0.085],
+          [0.18, -0.075],
+          [0.15, 0.095],
+          [-0.14, 0.095],
+        ],
+        0.024,
+        0.006,
+        0.005
+      );
+      endplateGeo.rotateY(Math.PI * 0.5);
       [-1.0, 1.0].forEach((sx) => {
         const ep = new THREE.Mesh(endplateGeo, bodyPaintMat);
         ep.position.set(sx, 0.76, 2.10);
         this.bodyGroup.add(ep);
       });
-      const strutGeo = new THREE.BoxGeometry(0.03, 0.30, 0.11);
+      // Sculpted swept swan-neck wing pylons (Apex GT-8 reference)
+      const pylonShapeGeo = buildBeveledAeroShape(
+        [
+          [-0.08, -0.16],
+          [0.04, -0.16],
+          [0.10, 0.16],
+          [0.0, 0.17],
+        ],
+        0.026,
+        0.005,
+        0.005
+      );
+      pylonShapeGeo.rotateY(Math.PI * 0.5);
       [-0.42, 0.42].forEach((sx) => {
-        const strut = new THREE.Mesh(strutGeo, glossBlackMat);
-        strut.position.set(sx, 0.64, 2.05);
-        strut.rotation.x = 0.18;
+        const strut = new THREE.Mesh(pylonShapeGeo, glossBlackMat);
+        strut.position.set(sx, 0.63, 2.04);
         this.bodyGroup.add(strut);
       });
-      this.disposables.push(wingGeo, endplateGeo, strutGeo);
+      this.disposables.push(wingGeo, endplateGeo, pylonShapeGeo);
     }
 
     // --- 7. Angular/Triangular Integrated Sports-Car Headlight Assemblies ---
@@ -1498,8 +1629,19 @@ export class VehicleMesh {
       const lowerFang = new THREE.Mesh(lowerFangGeo, headlightLedMat);
       this.bodyGroup.add(upperFang, lowerFang);
 
-      // Sculpted carbon outer chin flick / dive plane wrapping into splitter endplate
-      const canardGeo = new THREE.BoxGeometry(0.095, 0.022, 0.24);
+      // Sculpted beveled carbon outer chin flick / dive plane wrapping into splitter endplate
+      const canardGeo = buildBeveledAeroShape(
+        [
+          [-0.06, -0.12],
+          [0.06, -0.09],
+          [0.04, 0.12],
+          [-0.05, 0.10],
+        ],
+        0.018,
+        0.004,
+        0.004
+      );
+      canardGeo.rotateX(Math.PI * 0.5);
       const canard = new THREE.Mesh(canardGeo, carbonMat);
       canard.position.set(side * 0.945, -0.075, -2.155);
       canard.rotation.set(0.14, side * -0.18, side * -0.22);
@@ -1714,26 +1856,38 @@ export class VehicleMesh {
     cfg: VehicleConfig,
     dt: number,
     shiftPopTimer: number,
-    roadSlope = 0
+    roadSlope = 0,
+    pose?: RenderPoseOverride
   ): void {
     const safeDt = Math.max(0.001, Math.min(dt, 0.05));
-    this.root.position.set(state.x, state.y + Math.max(0, state.bounceY), state.z);
+    const px = pose ? pose.x : state.x;
+    const py = pose ? pose.y : state.y;
+    const pz = pose ? pose.z : state.z;
+    const pyaw = pose ? pose.yaw : state.yaw;
+    const prollAngle = pose ? pose.rollAngle : state.rollAngle;
+    const ppitchFlip = pose ? pose.pitchFlipAngle : state.pitchFlipAngle;
+    const pheave = pose ? pose.heave : state.heave;
+    const ppitch = pose ? pose.pitch : state.pitch;
+    const proll = pose ? pose.roll : state.roll;
+    const pbounceY = pose ? pose.bounceY : state.bounceY;
+
+    this.root.position.set(px, py + Math.max(0, pbounceY), pz);
     // Align root cleanly with overpass/tunnel road pitch slope and yaw
     const slopePitch = Math.atan(roadSlope) * 0.9;
     this.root.rotation.order = 'YXZ';
-    this.root.rotation.set(slopePitch, state.yaw, 0);
+    this.root.rotation.set(slopePitch, pyaw, 0);
 
     // Exact 8-corner rotated contact lift keeps BOTH chassis & wheels strictly above the asphalt
     const rollLift = VehicleMesh.computeRolloverLift(
-      state.rollAngle,
-      state.pitchFlipAngle,
+      prollAngle,
+      ppitchFlip,
       cfg.colliderHalfWidth,
       cfg.colliderHalfLength,
       this.hullHeight
     );
     this.chassisPivot.position.y = rollLift;
     this.chassisPivot.rotation.order = 'YXZ';
-    this.chassisPivot.rotation.set(state.pitchFlipAngle, 0, state.rollAngle);
+    this.chassisPivot.rotation.set(ppitchFlip, 0, prollAngle);
 
     // Subtle body vibration strictly on impacts (zero jitter during smooth driving)
     let shakeX = 0;
@@ -1751,14 +1905,17 @@ export class VehicleMesh {
     const dmgNorm = THREE.MathUtils.clamp((state.damage ?? 0) / 100, 0, 1);
     const dmgTiltX = dmgNorm > 0.2 ? (dmgNorm - 0.2) * 0.055 : 0;
     const dmgTiltZ = dmgNorm > 0.35 ? (dmgNorm - 0.35) * -0.068 : 0;
-    this.bodyGroup.position.set(shakeX, 0.43 + state.heave + shakeY, 0);
-    this.bodyGroup.rotation.set(state.pitch + dmgTiltX, 0, -state.roll + shakeRoll + dmgTiltZ);
+    this.bodyGroup.position.set(shakeX, 0.43 + pheave + shakeY, 0);
+    this.bodyGroup.rotation.set(ppitch + dmgTiltX, 0, -proll + shakeRoll + dmgTiltZ);
 
     if (this.bodyPaintMatRef) {
       const charFactor = state.isDestroyed ? 0.72 : Math.pow(dmgNorm, 1.45) * 0.42;
-      this.tmpPaintColor.copy(this.basePaintColor).lerp(this.charredPaintColor, charFactor);
-      this.bodyPaintMatRef.color.copy(this.tmpPaintColor);
-      this.bodyPaintMatRef.clearcoat = THREE.MathUtils.lerp(1.0, 0.16, charFactor);
+      if (Math.abs(charFactor - this.lastCharFactor) > 0.004) {
+        this.lastCharFactor = charFactor;
+        this.tmpPaintColor.copy(this.basePaintColor).lerp(this.charredPaintColor, charFactor);
+        this.bodyPaintMatRef.color.copy(this.tmpPaintColor);
+        this.bodyPaintMatRef.clearcoat = THREE.MathUtils.lerp(1.0, 0.16, charFactor);
+      }
     }
 
     const uprightFactor = THREE.MathUtils.clamp(Math.abs(Math.cos(state.rollAngle)), 0.18, 1.0);
@@ -1920,6 +2077,7 @@ export class VehicleMesh {
     if (this.bodyPaintMatRef) {
       this.bodyPaintMatRef.color.copy(this.basePaintColor);
       this.bodyPaintMatRef.clearcoat = 1.0;
+      this.lastCharFactor = 0;
     }
     this.contactShadow.scale.set(1, 1, 1);
     this.headlightLeft.intensity = 0;

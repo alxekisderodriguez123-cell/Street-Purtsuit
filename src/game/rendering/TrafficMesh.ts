@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { TrafficCategory, VehiclePhysicsState } from '../types';
 import { TRAFFIC_CATALOG, type TrafficArchetypeSpec } from '../traffic/TrafficCatalog';
-import { VehicleMesh } from './VehicleMesh';
+import { VehicleMesh, type RenderPoseOverride } from './VehicleMesh';
 
 interface TrafficWheelRig {
   pivot: THREE.Group;
@@ -317,26 +317,37 @@ export class TrafficMesh {
     this.envTailGlowScale = tailGlowScale;
   }
 
-  public syncFromPhysics(state: VehiclePhysicsState, roadSlope = 0): void {
-    this.root.position.set(state.x, state.y + Math.max(0, state.bounceY), state.z);
+  public syncFromPhysics(state: VehiclePhysicsState, roadSlope = 0, pose?: RenderPoseOverride): void {
+    const px = pose ? pose.x : state.x;
+    const py = pose ? pose.y : state.y;
+    const pz = pose ? pose.z : state.z;
+    const pyaw = pose ? pose.yaw : state.yaw;
+    const prollAngle = pose ? pose.rollAngle : state.rollAngle;
+    const ppitchFlip = pose ? pose.pitchFlipAngle : state.pitchFlipAngle;
+    const pheave = pose ? pose.heave : state.heave;
+    const ppitch = pose ? pose.pitch : state.pitch;
+    const proll = pose ? pose.roll : state.roll;
+    const pbounceY = pose ? pose.bounceY : state.bounceY;
+
+    this.root.position.set(px, py + Math.max(0, pbounceY), pz);
     const slopePitch = Math.atan(roadSlope) * 0.9;
     this.root.rotation.order = 'YXZ';
-    this.root.rotation.set(slopePitch, state.yaw, 0);
+    this.root.rotation.set(slopePitch, pyaw, 0);
 
     const cfg = this.spec.physics;
     const rollLift = VehicleMesh.computeRolloverLift(
-      state.rollAngle,
-      state.pitchFlipAngle,
+      prollAngle,
+      ppitchFlip,
       cfg.colliderHalfWidth,
       cfg.colliderHalfLength,
       this.spec.heightM
     );
     this.chassisPivot.position.y = rollLift;
     this.chassisPivot.rotation.order = 'YXZ';
-    this.chassisPivot.rotation.set(state.pitchFlipAngle, 0, state.rollAngle);
+    this.chassisPivot.rotation.set(ppitchFlip, 0, prollAngle);
 
-    this.bodyGroup.position.set(0, state.heave, 0);
-    this.bodyGroup.rotation.set(state.pitch, 0, -state.roll);
+    this.bodyGroup.position.set(0, pheave, 0);
+    this.bodyGroup.rotation.set(ppitch, 0, -proll);
 
     const isDead = state.isDestroyed;
     this.headlightMat.emissiveIntensity = isDead

@@ -33,6 +33,7 @@ export interface PoliceAiUpdateContext {
   readonly policeLatOffset: number;
   readonly policeHalfWidth: number;
   readonly policeHalfLength: number;
+  readonly policeHalfWidthRoad?: number;
   readonly maxSpeedMs: number;
   readonly targetId: string;
   readonly targetState: VehiclePhysicsState;
@@ -76,6 +77,7 @@ export class PoliceAI {
   private recoveryTimer = 0;
   private stuckTimer = 0;
   private detectionTimer = 0;
+  private cachedCornerLimit = 120;
   private readonly cachedAvoidance: AvoidanceDecision = {
     recommendedLaneOffsetM: 0,
     speedCapMs: 80,
@@ -115,6 +117,7 @@ export class PoliceAI {
     this.recoveryTimer = 0;
     this.stuckTimer = 0;
     this.detectionTimer = 0;
+    this.cachedCornerLimit = 120;
     this.weaponStateTimer = 0;
     this.fireCooldown = 1.2 + Math.random() * 0.9;
     this.roundsLeftInBurst = 0;
@@ -154,8 +157,11 @@ export class PoliceAI {
     const uprightness = Math.cos(policeState.rollAngle);
     const isDisabled = policeState.isDestroyed || policeState.isOverturned || uprightness < 0.45;
 
-    const progress = track.getProgressInfo(policeState.x, policeState.z, ctx.trackHint);
-    const maxSafeLat = Math.max(2.6, progress.halfWidth - policeHalfWidth - 1.25);
+    const roadHalfWidth =
+      ctx.policeHalfWidthRoad !== undefined && ctx.policeHalfWidthRoad > 0
+        ? ctx.policeHalfWidthRoad
+        : track.getProgressInfo(policeState.x, policeState.z, ctx.trackHint).halfWidth;
+    const maxSafeLat = Math.max(2.6, roadHalfWidth - policeHalfWidth - 1.25);
 
     // --- 1. AI Behavioral State Transitions ---
     if (isDisabled) {
@@ -323,6 +329,19 @@ export class PoliceAI {
         this.cachedAvoidance
       );
 
+      // Throttled 5-point corner safety scan (20 Hz instead of every 120 Hz substep)
+      let maxCurvAhead = 0;
+      const scanDist = clamp(24 + speedMs * 1.25, 24, 115);
+      for (let s = 1; s <= 5; s++) {
+        const pt = track.getPointAtDistance(policeDistAlong + (scanDist * s) / 5);
+        const absC = Math.abs(pt.curvature);
+        if (absC > maxCurvAhead) maxCurvAhead = absC;
+      }
+      this.cachedCornerLimit =
+        maxCurvAhead > 0.0013
+          ? Math.sqrt(9.4 / Math.max(0.0015, maxCurvAhead))
+          : maxSpeedMs;
+
       const recLane = this.cachedAvoidance.recommendedLaneOffsetM;
       if (
         this.cachedAvoidance.riskLevel > 0.50 ||
@@ -368,18 +387,8 @@ export class PoliceAI {
     const maxSteerDelta = (this.cachedAvoidance.riskLevel > 0.6 ? 4.4 : 3.2) * safeDt;
     this.smoothedSteer += clamp(targetSteer - this.smoothedSteer, -maxSteerDelta, maxSteerDelta);
 
-    // Predictive corner safety so police take bends smoothly without wiping out
-    let maxCurvAhead = 0;
-    const scanDist = clamp(24 + speedMs * 1.25, 24, 115);
-    for (let s = 1; s <= 5; s++) {
-      const pt = track.getPointAtDistance(policeDistAlong + (scanDist * s) / 5);
-      const absC = Math.abs(pt.curvature);
-      if (absC > maxCurvAhead) maxCurvAhead = absC;
-    }
-    const cornerLimit =
-      maxCurvAhead > 0.0013
-        ? Math.sqrt(9.4 / Math.max(0.0015, maxCurvAhead))
-        : maxSpeedMs;
+    // Predictive corner safety cached at 20 Hz so police take bends smoothly without wiping out
+    const cornerLimit = Math.min(this.cachedCornerLimit, maxSpeedMs);
 
     const rawFinalTarget = Math.min(desiredSpeedMs, cornerLimit, this.cachedAvoidance.speedCapMs);
     if (this.smoothedTargetSpeed <= 1) {

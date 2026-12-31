@@ -385,11 +385,28 @@ export function addDetailedCockpitInterior(
   const centerConsole = new THREE.Mesh(consoleGeo, trimMat);
   centerConsole.position.set(0, baseY + 0.09, seatZ - 0.12);
 
-  // Driver steering wheel + column on left side
+  // Digital instrument binnacle cowl behind steering wheel
+  const binnacleGeo = new THREE.BoxGeometry(0.32, 0.085, 0.14);
+  const binnacle = new THREE.Mesh(binnacleGeo, trimMat);
+  binnacle.position.set(-spread, baseY + 0.255, seatZ - 0.56);
+  binnacle.rotation.x = -0.22;
+
+  // Driver steering wheel + center hub + crossbar + column on left side
   const steerGeo = new THREE.TorusGeometry(0.12, 0.017, 8, 18);
   const steerWheel = new THREE.Mesh(steerGeo, trimMat);
   steerWheel.position.set(-spread, baseY + 0.22, seatZ - 0.42);
   steerWheel.rotation.x = -0.35;
+
+  const steerHubGeo = new THREE.CylinderGeometry(0.036, 0.036, 0.03, 10);
+  steerHubGeo.rotateX(Math.PI * 0.5);
+  const steerHub = new THREE.Mesh(steerHubGeo, accentMat);
+  steerHub.position.set(-spread, baseY + 0.22, seatZ - 0.42);
+  steerHub.rotation.x = -0.35;
+
+  const steerSpokeGeo = new THREE.BoxGeometry(0.21, 0.022, 0.016);
+  const steerSpoke = new THREE.Mesh(steerSpokeGeo, trimMat);
+  steerSpoke.position.set(-spread, baseY + 0.215, seatZ - 0.42);
+  steerSpoke.rotation.x = -0.35;
 
   const seatShape = new THREE.Shape();
   seatShape.moveTo(-0.07, 0);
@@ -409,21 +426,40 @@ export function addDetailedCockpitInterior(
   seatGeo.rotateY(Math.PI * 0.5);
 
   const headrestGeo = new THREE.BoxGeometry(0.22, 0.13, 0.09);
+  const sideBolsterGeo = new THREE.BoxGeometry(0.065, 0.28, 0.36);
 
   [-spread, spread].forEach((sx) => {
     const seat = new THREE.Mesh(seatGeo, interiorMat);
     seat.position.set(sx, baseY + 0.02, seatZ);
     const bolster = new THREE.Mesh(headrestGeo, accentMat);
     bolster.position.set(sx, baseY + 0.38, seatZ + 0.08);
-    bodyGroup.add(seat, bolster);
+    const bL = new THREE.Mesh(sideBolsterGeo, interiorMat);
+    bL.position.set(sx - 0.18, baseY + 0.16, seatZ - 0.02);
+    bL.rotation.z = -0.12;
+    const bR = new THREE.Mesh(sideBolsterGeo, interiorMat);
+    bR.position.set(sx + 0.18, baseY + 0.16, seatZ - 0.02);
+    bR.rotation.z = 0.12;
+    bodyGroup.add(seat, bolster, bL, bR);
   });
 
   const mirrorGeo = new THREE.BoxGeometry(0.17, 0.045, 0.04);
   const mirror = new THREE.Mesh(mirrorGeo, trimMat);
   mirror.position.set(0, baseY + 0.34, seatZ - 0.52);
 
-  bodyGroup.add(tub, dash, centerConsole, steerWheel, mirror);
-  disposables.push(tubGeo, dashGeo, consoleGeo, steerGeo, seatGeo, headrestGeo, mirrorGeo);
+  bodyGroup.add(tub, dash, centerConsole, binnacle, steerWheel, steerHub, steerSpoke, mirror);
+  disposables.push(
+    tubGeo,
+    dashGeo,
+    consoleGeo,
+    binnacleGeo,
+    steerGeo,
+    steerHubGeo,
+    steerSpokeGeo,
+    seatGeo,
+    headrestGeo,
+    sideBolsterGeo,
+    mirrorGeo
+  );
 
   if (options?.addRollbar) {
     const barGeo = new THREE.TorusGeometry(0.46, 0.022, 6, 16, Math.PI);
@@ -461,8 +497,12 @@ export function buildHighDetailWheels(
 
   const hubCapGeo = new THREE.CylinderGeometry(wheelR * 0.175, wheelR * 0.195, baseW * 0.36, 14);
   hubCapGeo.rotateZ(Math.PI * 0.5);
+  const centerNutGeo = new THREE.CylinderGeometry(wheelR * 0.085, wheelR * 0.105, baseW * 0.42, 6);
+  centerNutGeo.rotateZ(Math.PI * 0.5);
   const discGeo = new THREE.CylinderGeometry(wheelR * 0.54, wheelR * 0.54, 0.036, 20);
   discGeo.rotateZ(Math.PI * 0.5);
+  const discHatGeo = new THREE.CylinderGeometry(wheelR * 0.25, wheelR * 0.27, 0.068, 16);
+  discHatGeo.rotateZ(Math.PI * 0.5);
   const caliperGeo = new THREE.BoxGeometry(0.10, 0.22, 0.14);
 
   // Tapered beveled 3D spoke profile extruded cleanly from hub to outer barrel
@@ -494,7 +534,9 @@ export function buildHighDetailWheels(
     innerBackingGeo,
     rimLipGeo,
     hubCapGeo,
+    centerNutGeo,
     discGeo,
+    discHatGeo,
     caliperGeo,
     spokeGeo
   );
@@ -558,10 +600,12 @@ export function buildHighDetailWheels(
     lip.position.x = sideSign * (wWidth * 0.44);
     spinGroup.add(lip);
 
-    // Brake disc & caliper tucked realistically behind outer spoke plane
+    // Brake disc, hat bell & caliper tucked realistically behind outer spoke plane
     const disc = new THREE.Mesh(discGeo, mats.discMat);
     disc.position.x = sideSign * (wWidth * 0.08);
-    spinGroup.add(disc);
+    const discHat = new THREE.Mesh(discHatGeo, mats.trimMat);
+    discHat.position.x = sideSign * (wWidth * 0.09);
+    spinGroup.add(disc, discHat);
 
     const spokeFaceX = sideSign * (wWidth * 0.34);
 
@@ -618,7 +662,12 @@ export function buildHighDetailWheels(
     if (style !== 'police_steelie') {
       const cap = new THREE.Mesh(hubCapGeo, mats.glossBlackMat);
       cap.position.x = sideSign * (wWidth * 0.30);
-      spinGroup.add(cap);
+      const nut = new THREE.Mesh(
+        centerNutGeo,
+        style === 'obsidian_5spoke_red' ? (redStripeMat ?? mats.caliperMat) : mats.rimBrightMat
+      );
+      nut.position.x = sideSign * (wWidth * 0.32);
+      spinGroup.add(cap, nut);
     }
 
     const caliper = new THREE.Mesh(caliperGeo, mats.caliperMat);

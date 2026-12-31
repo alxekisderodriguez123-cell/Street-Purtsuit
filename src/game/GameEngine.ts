@@ -35,7 +35,7 @@ import {
 import { NightSkyDome, createNightCityEnvironment } from './rendering/SkyDome';
 import { TrafficMesh } from './rendering/TrafficMesh';
 import { VehicleEffects } from './rendering/VehicleEffects';
-import { VehicleMesh } from './rendering/VehicleMesh';
+import { VehicleMesh, type RenderPoseOverride } from './rendering/VehicleMesh';
 import { WorldMesh } from './rendering/WorldMesh';
 import type {
   GameScreenMode,
@@ -55,11 +55,86 @@ import { TrackLayout } from './world/TrackLayout';
 
 const FIXED_PHYSICS_DT = 1 / 120; // 120 Hz deterministic vehicle physics
 const MAX_FRAME_DT = 0.05;
+const MAX_RENDER_FPS = 60;
+const TARGET_FRAME_INTERVAL_MS = 1000 / MAX_RENDER_FPS; // 16.6667 ms strict 60 FPS render cap
+const FRAME_TOLERANCE_MS = 1.0;
 const MENU_FRAME_INTERVAL_MS = 1000 / 30; // ~30 FPS cadence for menu & garage turntable
 const HUD_PUBLISH_INTERVAL = 1 / 15; // 15 Hz React HUD snapshots (smooth UI, lower GC churn)
 const MAX_DYNAMIC_STREET_LIGHTS = 8;
 const COOL_LAMP_COLOR = 0xeef3fa;
 const WARM_LAMP_COLOR = 0xffb95e;
+
+function wrapAngleDelta(delta: number): number {
+  let d = delta;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return d;
+}
+
+function copyPose(dst: RenderPoseOverride, src: {
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  rollAngle: number;
+  pitchFlipAngle: number;
+  heave: number;
+  pitch: number;
+  roll: number;
+  bounceY: number;
+}): void {
+  dst.x = src.x;
+  dst.y = src.y;
+  dst.z = src.z;
+  dst.yaw = src.yaw;
+  dst.rollAngle = src.rollAngle;
+  dst.pitchFlipAngle = src.pitchFlipAngle;
+  dst.heave = src.heave;
+  dst.pitch = src.pitch;
+  dst.roll = src.roll;
+  dst.bounceY = src.bounceY;
+}
+
+function lerpPose(
+  out: RenderPoseOverride,
+  prev: RenderPoseOverride | undefined,
+  curr: {
+    x: number;
+    y: number;
+    z: number;
+    yaw: number;
+    rollAngle: number;
+    pitchFlipAngle: number;
+    heave: number;
+    pitch: number;
+    roll: number;
+    bounceY: number;
+  },
+  alpha: number
+): RenderPoseOverride {
+  if (!prev) {
+    copyPose(out, curr);
+    return out;
+  }
+  const dx = curr.x - prev.x;
+  const dz = curr.z - prev.z;
+  // Guard against teleport/reset/recovery snaps (avoid interpolating across huge jumps)
+  if (dx * dx + dz * dz > 64) {
+    copyPose(out, curr);
+    return out;
+  }
+  out.x = prev.x + dx * alpha;
+  out.y = prev.y + (curr.y - prev.y) * alpha;
+  out.z = prev.z + dz * alpha;
+  out.yaw = prev.yaw + wrapAngleDelta(curr.yaw - prev.yaw) * alpha;
+  out.rollAngle = prev.rollAngle + wrapAngleDelta(curr.rollAngle - prev.rollAngle) * alpha;
+  out.pitchFlipAngle = prev.pitchFlipAngle + wrapAngleDelta(curr.pitchFlipAngle - prev.pitchFlipAngle) * alpha;
+  out.heave = prev.heave + (curr.heave - prev.heave) * alpha;
+  out.pitch = prev.pitch + (curr.pitch - prev.pitch) * alpha;
+  out.roll = prev.roll + (curr.roll - prev.roll) * alpha;
+  out.bounceY = prev.bounceY + (curr.bounceY - prev.bounceY) * alpha;
+  return out;
+}
 
 /**
  * Lightweight 6-tap peripheral radial motion blur shader.
@@ -145,6 +220,21 @@ export class GameEngine {
   private readonly activeTrafficIdSet = new Set<string>();
   private readonly staleIds: string[] = [];
   private readonly tmpMuzzleVec = new THREE.Vector3();
+  private readonly prevRacerPoses = new Map<string, RenderPoseOverride>();
+  private readonly prevPolicePoses = new Map<string, RenderPoseOverride>();
+  private readonly prevTrafficPoses = new Map<string, RenderPoseOverride>();
+  private readonly tmpInterpPose: RenderPoseOverride = {
+    x: 0,
+    y: 0,
+    z: 0,
+    yaw: 0,
+    rollAngle: 0,
+    pitchFlipAngle: 0,
+    heave: 0,
+    pitch: 0,
+    roll: 0,
+    bounceY: 0,
+  };
   private vehicleMesh: VehicleMesh;
   private readonly garageScene: GarageScene;
 
@@ -190,6 +280,8 @@ export class GameEngine {
 
   // Timing & run state
   private lastTimestamp = 0;
+  private lastRenderTs = 0;
+  private nextRenderDueTs = 0;
   private lastMenuRenderTs = 0;
   private accumulator = 0;
   private hudTimer = 0;
@@ -1185,6 +1277,8 @@ export class GameEngine {
 
   private resetFrameTiming(): void {
     this.lastTimestamp = performance.now();
+    this.lastRenderTs = 0;
+    this.nextRenderDueTs = 0;
     this.lastMenuRenderTs = 0;
     this.accumulator = 0;
     this.hudTimer = 0;
@@ -1194,6 +1288,9 @@ export class GameEngine {
     this.lastLampScanX = 1e9;
     this.lastLampScanZ = 1e9;
     this.worldAnimTimer = 0;
+    this.prevRacerPoses.clear();
+    this.prevPolicePoses.clear();
+    this.prevTrafficPoses.clear();
   }
 
   private cancelScheduledFrame(): void {
@@ -1364,7 +1461,27 @@ export class GameEngine {
       return;
     }
 
-    const rawDt = Math.max(0, (now - this.lastTimestamp) * 0.001);
+    // Strict 60 FPS max render cap using actual requestAnimationFrame timestamp.
+    // On 90/120/144 Hz Android displays, skips excess callbacks without drift or catch-up bursts.
+    if (!this.isSoftwareGl) {
+      if (this.nextRenderDueTs > 0 && now + FRAME_TOLERANCE_MS < this.nextRenderDueTs) {
+        this.scheduleNextFrame();
+        return;
+      }
+      if (this.nextRenderDueTs === 0) {
+        this.nextRenderDueTs = now + TARGET_FRAME_INTERVAL_MS;
+      } else {
+        this.nextRenderDueTs += TARGET_FRAME_INTERVAL_MS;
+        // Re-anchor on slow/lagged frames so we never fire back-to-back catch-up renders
+        if (now - this.nextRenderDueTs > TARGET_FRAME_INTERVAL_MS) {
+          this.nextRenderDueTs = now + TARGET_FRAME_INTERVAL_MS;
+        }
+      }
+    }
+
+    const baseTs = this.lastRenderTs > 0 ? this.lastRenderTs : this.lastTimestamp;
+    const rawDt = Math.max(0, (now - baseTs) * 0.001);
+    this.lastRenderTs = now;
     this.lastTimestamp = now;
     const dt = Math.min(rawDt, MAX_FRAME_DT);
     this.totalTimeSec += dt;
@@ -1413,6 +1530,38 @@ export class GameEngine {
     const maxSteps = 4;
     const physStart = import.meta.env.DEV ? performance.now() : 0;
     while (this.accumulator >= FIXED_PHYSICS_DT && steps < maxSteps) {
+      // Snapshot pre-step poses right before the final expected substep for zero-GC 60 Hz interpolation
+      if (this.accumulator < FIXED_PHYSICS_DT * 2 || steps === maxSteps - 1) {
+        for (let i = 0; i < this.raceManager.racers.length; i++) {
+          const r = this.raceManager.racers[i];
+          let slot = this.prevRacerPoses.get(r.id);
+          if (!slot) {
+            slot = { x: 0, y: 0, z: 0, yaw: 0, rollAngle: 0, pitchFlipAngle: 0, heave: 0, pitch: 0, roll: 0, bounceY: 0 };
+            this.prevRacerPoses.set(r.id, slot);
+          }
+          copyPose(slot, r.physics.state);
+        }
+        for (let i = 0; i < pursuit.units.length; i++) {
+          const u = pursuit.units[i];
+          let slot = this.prevPolicePoses.get(u.id);
+          if (!slot) {
+            slot = { x: 0, y: 0, z: 0, yaw: 0, rollAngle: 0, pitchFlipAngle: 0, heave: 0, pitch: 0, roll: 0, bounceY: 0 };
+            this.prevPolicePoses.set(u.id, slot);
+          }
+          copyPose(slot, u.physics.state);
+        }
+        const tUnits = this.raceManager.traffic.units;
+        for (let i = 0; i < tUnits.length; i++) {
+          const t = tUnits[i];
+          let slot = this.prevTrafficPoses.get(t.id);
+          if (!slot) {
+            slot = { x: 0, y: 0, z: 0, yaw: 0, rollAngle: 0, pitchFlipAngle: 0, heave: 0, pitch: 0, roll: 0, bounceY: 0 };
+            this.prevTrafficPoses.set(t.id, slot);
+          }
+          copyPose(slot, t.physics.state);
+        }
+      }
+
       this.raceManager.step(FIXED_PHYSICS_DT, currentInput, (unitId) => {
         const entry = this.activePoliceMeshes.get(unitId);
         if (!entry) return null;
@@ -1436,11 +1585,9 @@ export class GameEngine {
       for (let e = 0; e < pursuit.frameUnitExplosions.length; e++) {
         const exp = pursuit.frameUnitExplosions[e];
         vehicleEffects.emitExplosion(exp.x, exp.y, exp.z);
-        const dist = Math.hypot(
-          exp.x - this.raceManager.player.physics.state.x,
-          exp.z - this.raceManager.player.physics.state.z
-        );
-        if (dist < 65) {
+        const expDx = exp.x - this.raceManager.player.physics.state.x;
+        const expDz = exp.z - this.raceManager.player.physics.state.z;
+        if (expDx * expDx + expDz * expDz < 65 * 65) {
           this.collisionAudio?.triggerImpact(28, 0.9, 'obstacle', 'asphalt');
         }
       }
@@ -1452,6 +1599,7 @@ export class GameEngine {
       // Discard excess lag rather than triggering a spiral of death on slow frames
       this.accumulator = 0;
     }
+    const interpAlpha = Math.max(0, Math.min(1, this.accumulator / FIXED_PHYSICS_DT));
     if (import.meta.env.DEV) {
       this.lastPhysicsMs = performance.now() - physStart;
       this.lastPhysicsSubsteps = steps;
@@ -1467,9 +1615,7 @@ export class GameEngine {
     this.finishTimeSec = playerRacer.finishTimeSec;
     this.topSpeedKmh = playerRacer.topSpeedKmh;
 
-    const info = this.track.getProgressInfo(this.physics.state.x, this.physics.state.z, playerRacer.trackHint);
-
-    // 1. Sync ALL 4 fleet racers (player + 3 CPU rivals)
+    // 1. Sync ALL 4 fleet racers (player + 3 CPU rivals) with interpolated 60 Hz visual pose
     for (let i = 0; i < this.raceManager.racers.length; i++) {
       const r = this.raceManager.racers[i];
       const mesh = this.fleetMeshes.get(r.spec.id);
@@ -1477,12 +1623,20 @@ export class GameEngine {
       if (!r.isPlayer) {
         r.physics.state.y = THREE.MathUtils.damp(r.physics.state.y, r.roadY, 18, dt);
       }
+      const prevPose = steps > 0 ? this.prevRacerPoses.get(r.id) : undefined;
+      const renderPose = prevPose
+        ? lerpPose(this.tmpInterpPose, prevPose, r.physics.state, interpAlpha)
+        : undefined;
+      if (renderPose) {
+        renderPose.y = r.physics.state.y;
+      }
       mesh.syncFromPhysics(
         r.physics.state,
         r.spec.physics,
         dt,
         r.physics.shiftPopTimer,
-        r.roadSlope
+        r.roadSlope,
+        renderPose
       );
     }
 
@@ -1499,7 +1653,9 @@ export class GameEngine {
       }
     });
     for (let i = 0; i < this.staleIds.length; i++) {
-      this.releaseTrafficMesh(this.staleIds[i]);
+      const staleId = this.staleIds[i];
+      this.prevTrafficPoses.delete(staleId);
+      this.releaseTrafficMesh(staleId);
     }
     for (let i = 0; i < trafficUnits.length; i++) {
       const t = trafficUnits[i];
@@ -1510,7 +1666,14 @@ export class GameEngine {
         this.activeTrafficMeshes.set(t.id, entry);
       }
       t.physics.state.y = THREE.MathUtils.damp(t.physics.state.y, t.roadY, 18, dt);
-      entry.mesh.syncFromPhysics(t.physics.state, t.roadSlope);
+      const prevTraffic = steps > 0 ? this.prevTrafficPoses.get(t.id) : undefined;
+      const trafficPose = prevTraffic
+        ? lerpPose(this.tmpInterpPose, prevTraffic, t.physics.state, interpAlpha)
+        : undefined;
+      if (trafficPose) {
+        trafficPose.y = t.physics.state.y;
+      }
+      entry.mesh.syncFromPhysics(t.physics.state, t.roadSlope, trafficPose);
 
       if (t.crashed && t.physics.state.damage >= 35) {
         const acc = (this.trafficSmokeAccum.get(t.id) ?? 0) + dt;
@@ -1540,11 +1703,16 @@ export class GameEngine {
       }
     });
     for (let i = 0; i < this.staleIds.length; i++) {
-      this.releasePoliceMesh(this.staleIds[i]);
+      const staleId = this.staleIds[i];
+      this.prevPolicePoses.delete(staleId);
+      this.releasePoliceMesh(staleId);
     }
 
-    let nearestDist = Infinity;
-    let nearestClosingMs = 0;
+    let nearestDistSq = Infinity;
+    let nearestDx = 0;
+    let nearestDz = 0;
+    let nearestVx = 0;
+    let nearestVz = 0;
     let nearestX = 0;
     let nearestY = 0;
     let nearestZ = 0;
@@ -1558,18 +1726,25 @@ export class GameEngine {
         this.activePoliceMeshes.set(u.id, entry);
       }
       u.physics.state.y = THREE.MathUtils.damp(u.physics.state.y, u.roadY, 18, dt);
+      const prevPol = steps > 0 ? this.prevPolicePoses.get(u.id) : undefined;
+      const polPose = prevPol
+        ? lerpPose(this.tmpInterpPose, prevPol, u.physics.state, interpAlpha)
+        : undefined;
+      if (polPose) {
+        polPose.y = u.physics.state.y;
+      }
       entry.mesh.syncFromPhysics(
         u.physics.state,
         u.spec.physics,
         dt,
         u.physics.shiftPopTimer,
-        u.roadSlope
+        u.roadSlope,
+        polPose
       );
 
       const dx = u.physics.state.x - this.physics.state.x;
       const dz = u.physics.state.z - this.physics.state.z;
       const distSq = dx * dx + dz * dz;
-      const dist = Math.sqrt(distSq);
 
       // Distance-cull heavy articulated police visuals (lightbars, officer aiming rig) beyond 160 m
       if (distSq < 25600 || u.wrecked) {
@@ -1602,16 +1777,25 @@ export class GameEngine {
         }
       }
 
-      if (!u.wrecked && dist < nearestDist) {
-        nearestDist = dist;
-        const relVx = this.physics.state.vx - u.physics.state.vx;
-        const relVz = this.physics.state.vz - u.physics.state.vz;
-        nearestClosingMs = dist > 0.5 ? (relVx * dx + relVz * dz) / dist : 0;
+      if (!u.wrecked && distSq < nearestDistSq) {
+        nearestDistSq = distSq;
+        nearestDx = dx;
+        nearestDz = dz;
+        nearestVx = u.physics.state.vx;
+        nearestVz = u.physics.state.vz;
         nearestX = u.physics.state.x;
         nearestY = u.physics.state.y;
         nearestZ = u.physics.state.z;
       }
     }
+
+    const nearestDist = nearestDistSq < Infinity ? Math.sqrt(nearestDistSq) : Infinity;
+    const nearestClosingMs =
+      nearestDist < Infinity && nearestDist > 0.5
+        ? ((this.physics.state.vx - nearestVx) * nearestDx +
+            (this.physics.state.vz - nearestVz) * nearestDz) /
+          nearestDist
+        : 0;
 
     if (pursuit.active) {
       projectileRenderer.sync(pursuit.projectiles);
@@ -1699,7 +1883,7 @@ export class GameEngine {
           ps.wheels[3].angularVelocity,
         ],
         wheelsGroundedCount: groundedCount,
-        surface: info.surface.kind,
+        surface: playerRacer.surface.kind,
         rollAngle: ps.rollAngle,
         activeCollision: ps.activeCollision,
         collisionCount: ps.collisionCount,
@@ -1716,7 +1900,7 @@ export class GameEngine {
     // One-shot heavy explosion impact sound upon vehicle destruction (no duplicate stacking)
     if (this.physics.state.explosionTriggered) {
       this.physics.state.explosionTriggered = false;
-      this.collisionAudio?.triggerImpact(34, 1.0, 'obstacle', info.surface.kind);
+      this.collisionAudio?.triggerImpact(34, 1.0, 'obstacle', playerRacer.surface.kind);
     }
 
     // Smoothly drive peripheral radial motion blur from vehicle speed (0 <= 70 km/h)
@@ -1737,7 +1921,8 @@ export class GameEngine {
     this.hudTimer += dt;
     if (this.hudTimer >= HUD_PUBLISH_INTERVAL) {
       this.hudTimer = 0;
-      this.publishHud(info);
+      const hudInfo = this.track.getProgressInfo(this.physics.state.x, this.physics.state.z, playerRacer.trackHint);
+      this.publishHud(hudInfo);
     }
 
     this.scheduleNextFrame();

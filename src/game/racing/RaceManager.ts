@@ -27,6 +27,7 @@ export interface RacerEntity {
   distanceAlong: number;
   progress: number;
   lateralOffset: number;
+  halfWidth: number;
   roadY: number;
   roadSlope: number;
   surface: SurfaceProperties;
@@ -219,6 +220,7 @@ export class RaceManager {
       distanceAlong: pInfo.distanceAlong,
       progress: pInfo.progress,
       lateralOffset: pInfo.lateralOffset,
+      halfWidth: pInfo.halfWidth,
       roadY: pInfo.roadY,
       roadSlope: pInfo.roadSlope,
       surface: pInfo.surface,
@@ -249,6 +251,7 @@ export class RaceManager {
         distanceAlong: info.distanceAlong,
         progress: info.progress,
         lateralOffset: info.lateralOffset,
+        halfWidth: info.halfWidth,
         roadY: info.roadY,
         roadSlope: info.roadSlope,
         surface: info.surface,
@@ -496,7 +499,9 @@ export class RaceManager {
             this.obstacleSnapshots,
             r.distanceAlong,
             r.spec.collision.halfWidthM,
-            r.spec.collision.halfLengthM
+            r.spec.collision.halfLengthM,
+            r.lateralOffset,
+            r.halfWidth
           );
         }
       } else if (r.finished) {
@@ -510,7 +515,9 @@ export class RaceManager {
             this.obstacleSnapshots,
             r.distanceAlong,
             r.spec.collision.halfWidthM,
-            r.spec.collision.halfLengthM
+            r.spec.collision.halfLengthM,
+            r.lateralOffset,
+            r.halfWidth
           );
           input = {
             steer: cpuOut.steer,
@@ -539,6 +546,7 @@ export class RaceManager {
       r.distanceAlong = postInfo.distanceAlong;
       r.progress = postInfo.progress;
       r.lateralOffset = postInfo.lateralOffset;
+      r.halfWidth = postInfo.halfWidth;
       r.roadY = postInfo.roadY;
       r.roadSlope = postInfo.roadSlope;
       r.surface = postInfo.surface;

@@ -1037,22 +1037,19 @@ export class WorldMesh {
       const subset = records.filter((r) => r.archetype === a);
       if (subset.length === 0) continue;
       const texSet = textures.buildings[a];
-      const mat = new THREE.MeshPhysicalMaterial({
+      const mat = new THREE.MeshStandardMaterial({
         map: texSet.map,
         emissive: 0xffffff,
         emissiveMap: texSet.emissiveMap,
         emissiveIntensity: a === 2 ? 1.08 : a === 1 ? 0.96 : 1.02,
         roughnessMap: texSet.roughnessMap,
-        roughness: 1.0,
-        metalness: a === 0 ? 0.62 : 0.36,
-        clearcoat: a === 0 ? 0.72 : 0.38,
-        clearcoatRoughness: a === 0 ? 0.10 : 0.22,
-        reflectivity: 1.0,
-        envMapIntensity: 1.25,
+        roughness: a === 0 ? 0.88 : 1.0,
+        metalness: a === 0 ? 0.58 : 0.34,
+        envMapIntensity: 1.18,
       });
       this.buildingMats.push(mat);
       this.buildingBaseEmissive.push(mat.emissiveIntensity);
-      this.buildingBaseClearcoatRough.push(mat.clearcoatRoughness);
+      this.buildingBaseClearcoatRough.push(a === 0 ? 0.10 : 0.22);
       this.disposables.push(mat);
 
       const mesh = new THREE.InstancedMesh(archetypeGeos[a], mat, subset.length);
