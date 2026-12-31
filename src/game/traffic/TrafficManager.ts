@@ -1,6 +1,13 @@
 import { VehiclePhysics } from '../physics/VehiclePhysics';
-import type { MiniMapBlip, SurfaceProperties, TrafficCategory, VehicleInput } from '../types';
-import type { TrackLayout } from '../world/TrackLayout';
+import type {
+  CollisionInfo,
+  MiniMapBlip,
+  SurfaceProperties,
+  TrackProgressInfo,
+  TrafficCategory,
+  VehicleInput,
+} from '../types';
+import { createEmptyProgressInfo, type TrackLayout } from '../world/TrackLayout';
 import {
   pickRandomTrafficCategory,
   TRAFFIC_CATALOG,
@@ -37,6 +44,15 @@ export interface TrafficUnitEntity {
   readonly cruiseSpeedMs: number;
   readonly physics: VehiclePhysics;
   readonly trackHint: { idx: number };
+  readonly progressScratch: TrackProgressInfo;
+  readonly resolveCollisionFn: (
+    x: number,
+    z: number,
+    yaw: number,
+    hw: number,
+    hl: number,
+    out?: CollisionInfo
+  ) => CollisionInfo | null;
   distanceAlong: number;
   lateralOffset: number;
   roadY: number;
@@ -249,10 +265,10 @@ export class TrafficManager {
         safeDt,
         this.sharedInput,
         u.surface,
-        (x, z, yaw, hw, hl) => this.track.resolveCollision(x, z, yaw, hw, hl, u.trackHint)
+        u.resolveCollisionFn
       );
 
-      const post = this.track.getProgressInfo(ps.x, ps.z, u.trackHint);
+      const post = this.track.getProgressInfoInto(ps.x, ps.z, u.progressScratch, u.trackHint);
       u.distanceAlong = post.distanceAlong;
       u.lateralOffset = post.lateralOffset;
       u.roadY = post.roadY;
@@ -306,7 +322,8 @@ export class TrafficManager {
     phys.state.speedKmh = cruiseSpeedMs * 3.6;
 
     const hint = { idx: 0 };
-    const info = this.track.getProgressInfo(sx, sz, hint);
+    const progressScratch = createEmptyProgressInfo();
+    const info = this.track.getProgressInfoInto(sx, sz, progressScratch, hint);
     const id = `traf-${this.nextUnitSeq}`;
     this.nextUnitSeq += 1;
 
@@ -329,6 +346,9 @@ export class TrafficManager {
       cruiseSpeedMs,
       physics: phys,
       trackHint: hint,
+      progressScratch,
+      resolveCollisionFn: (x, z, yw, hw, hl, out) =>
+        this.track.resolveCollision(x, z, yw, hw, hl, hint, out),
       distanceAlong: info.distanceAlong,
       lateralOffset: info.lateralOffset,
       roadY: info.roadY,

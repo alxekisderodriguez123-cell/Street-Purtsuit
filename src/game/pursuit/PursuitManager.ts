@@ -2,6 +2,7 @@ import type { ObstacleSnapshot } from '../ai/ObstacleAvoidance';
 import { VehiclePhysics } from '../physics/VehiclePhysics';
 import type { RacerEntity } from '../racing/RaceManager';
 import type {
+  CollisionInfo,
   MiniMapBlip,
   OfficerWeaponState,
   PoliceAiState,
@@ -10,9 +11,10 @@ import type {
   PursuitHudState,
   RaceDifficulty,
   SurfaceProperties,
+  TrackProgressInfo,
 } from '../types';
 import { getPoliceSpecByCategory, type VehicleSpec } from '../vehicles/VehicleCatalog';
-import type { TrackLayout } from '../world/TrackLayout';
+import { createEmptyProgressInfo, type TrackLayout } from '../world/TrackLayout';
 import { PoliceAI } from './PoliceAI';
 import {
   ProjectileSystem,
@@ -28,6 +30,15 @@ export interface PoliceUnitEntity {
   readonly physics: VehiclePhysics;
   readonly ai: PoliceAI;
   readonly trackHint: { idx: number };
+  readonly progressScratch: TrackProgressInfo;
+  readonly resolveCollisionFn: (
+    x: number,
+    z: number,
+    yaw: number,
+    hw: number,
+    hl: number,
+    out?: CollisionInfo
+  ) => CollisionInfo | null;
   readonly flankSign: -1 | 1;
   targetId: string;
   distanceAlong: number;
@@ -254,10 +265,15 @@ export class PursuitManager {
         safeDt,
         stepRes.input,
         u.surface,
-        (x, z, yaw, hw, hl) => this.track.resolveCollision(x, z, yaw, hw, hl, u.trackHint)
+        u.resolveCollisionFn
       );
 
-      const uPost = this.track.getProgressInfo(u.physics.state.x, u.physics.state.z, u.trackHint);
+      const uPost = this.track.getProgressInfoInto(
+        u.physics.state.x,
+        u.physics.state.z,
+        u.progressScratch,
+        u.trackHint
+      );
       u.distanceAlong = uPost.distanceAlong;
       u.lateralOffset = uPost.lateralOffset;
       u.halfWidth = uPost.halfWidth;
@@ -581,7 +597,8 @@ export class PursuitManager {
     phys.state.speedKmh = initSpeed * 3.6;
 
     const hint = { idx: 0 };
-    const info = this.track.getProgressInfo(sx, sz, hint);
+    const progressScratch = createEmptyProgressInfo();
+    const info = this.track.getProgressInfoInto(sx, sz, progressScratch, hint);
     const id = `pol-${this.nextUnitSeq}`;
     const flankSign: -1 | 1 = this.nextUnitSeq % 2 === 0 ? 1 : -1;
     this.nextUnitSeq += 1;
@@ -594,6 +611,9 @@ export class PursuitManager {
       physics: phys,
       ai,
       trackHint: hint,
+      progressScratch,
+      resolveCollisionFn: (x, z, yw, hw, hl, out) =>
+        this.track.resolveCollision(x, z, yw, hw, hl, hint, out),
       flankSign,
       targetId: target.id,
       distanceAlong: info.distanceAlong,

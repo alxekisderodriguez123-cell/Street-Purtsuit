@@ -147,8 +147,9 @@ export class WorldMesh {
   private pendingSkylineRatio = 1.0;
   private pendingVegetationRatio = 1.0;
   private coreCompleted = false;
+  private coreSubStage = 0;
   private nextBuildStage = 0;
-  public readonly totalBuildStages = 6;
+  public readonly totalBuildStages = 9;
   private lastEnvPreset: { preset: EnvironmentPreset; wetStrength: number; fogDensity?: number } | null = null;
   private readonly barrierMat: THREE.MeshStandardMaterial;
 
@@ -202,10 +203,10 @@ export class WorldMesh {
       map: textures.roadMap,
       roughnessMap: textures.roadRoughnessMap,
       normalMap: textures.roadNormalMap,
-      normalScale: new THREE.Vector2(0.56, 0.56),
+      normalScale: new THREE.Vector2(0.45, 0.45),
       roughness: 1.0,
-      metalness: 0.28,
-      envMapIntensity: 1.24,
+      metalness: 0.03,
+      envMapIntensity: 0.38,
       polygonOffset: true,
       polygonOffsetFactor: -1,
       polygonOffsetUnits: -1,
@@ -260,36 +261,41 @@ export class WorldMesh {
   }
 
   /**
-   * Core Part B: sidewalks, Jersey barriers, safety rails, end walls, gantries & hazard blocks.
+   * Advances core roadside geometry across 2 budgeted steps:
+   * - Step 0: sidewalks + Jersey barriers
+   * - Step 1: safety rails + end walls + gantries + hazard blocks
    */
-  public finishCoreStage(): void {
-    if (this.coreCompleted) return;
-    this.coreCompleted = true;
+  public advanceCoreStage(): boolean {
+    if (this.coreCompleted) return true;
     const track = this.track;
     const textures = this.textures;
 
-    const sidewalkMat = new THREE.MeshStandardMaterial({
-      map: textures.sidewalkMap,
-      roughness: 0.84,
-      metalness: 0.08,
-    });
-    const leftSidewalkGeo = this.buildSidewalkRibbon(track, -1);
-    const rightSidewalkGeo = this.buildSidewalkRibbon(track, 1);
-    const leftSidewalk = new THREE.Mesh(leftSidewalkGeo, sidewalkMat);
-    const rightSidewalk = new THREE.Mesh(rightSidewalkGeo, sidewalkMat);
-    leftSidewalk.receiveShadow = true;
-    rightSidewalk.receiveShadow = true;
-    this.group.add(leftSidewalk, rightSidewalk);
-    this.disposables.push(leftSidewalkGeo, rightSidewalkGeo, sidewalkMat);
+    if (this.coreSubStage === 0) {
+      this.coreSubStage = 1;
+      const sidewalkMat = new THREE.MeshStandardMaterial({
+        map: textures.sidewalkMap,
+        roughness: 0.84,
+        metalness: 0.08,
+      });
+      const leftSidewalkGeo = this.buildSidewalkRibbon(track, -1);
+      const rightSidewalkGeo = this.buildSidewalkRibbon(track, 1);
+      const leftSidewalk = new THREE.Mesh(leftSidewalkGeo, sidewalkMat);
+      const rightSidewalk = new THREE.Mesh(rightSidewalkGeo, sidewalkMat);
+      leftSidewalk.receiveShadow = true;
+      rightSidewalk.receiveShadow = true;
+      this.group.add(leftSidewalk, rightSidewalk);
+      this.disposables.push(leftSidewalkGeo, rightSidewalkGeo, sidewalkMat);
 
-    const leftBarrierGeo = this.buildBarrierRibbon(track, -1);
-    const rightBarrierGeo = this.buildBarrierRibbon(track, 1);
-    const leftBarrier = new THREE.Mesh(leftBarrierGeo, this.barrierMat);
-    const rightBarrier = new THREE.Mesh(rightBarrierGeo, this.barrierMat);
-    leftBarrier.receiveShadow = true;
-    rightBarrier.receiveShadow = true;
-    this.group.add(leftBarrier, rightBarrier);
-    this.disposables.push(leftBarrierGeo, rightBarrierGeo);
+      const leftBarrierGeo = this.buildBarrierRibbon(track, -1);
+      const rightBarrierGeo = this.buildBarrierRibbon(track, 1);
+      const leftBarrier = new THREE.Mesh(leftBarrierGeo, this.barrierMat);
+      const rightBarrier = new THREE.Mesh(rightBarrierGeo, this.barrierMat);
+      leftBarrier.receiveShadow = true;
+      rightBarrier.receiveShadow = true;
+      this.group.add(leftBarrier, rightBarrier);
+      this.disposables.push(leftBarrierGeo, rightBarrierGeo);
+      return false;
+    }
 
     const railMat = new THREE.MeshStandardMaterial({
       color: 0x5b6778,
@@ -317,6 +323,19 @@ export class WorldMesh {
     this.buildGantry(track.startPose, 28.5, textures.startBannerMap, 0x38bdf8);
     this.buildGantry(track.finishPose, 28.5, textures.finishBannerMap, 0xf59e0b);
     this.buildObstacles(track, textures);
+
+    this.coreSubStage = 2;
+    this.coreCompleted = true;
+    return true;
+  }
+
+  /**
+   * Completes all remaining core roadside steps synchronously.
+   */
+  public finishCoreStage(): void {
+    while (!this.coreCompleted) {
+      this.advanceCoreStage();
+    }
   }
 
   public isBuildComplete(): boolean {
@@ -328,7 +347,7 @@ export class WorldMesh {
    */
   public advanceBuildStage(): boolean {
     if (!this.coreCompleted) {
-      this.finishCoreStage();
+      this.advanceCoreStage();
       return false;
     }
     if (this.nextBuildStage >= this.totalBuildStages) return true;
@@ -339,28 +358,31 @@ export class WorldMesh {
 
     if (stage === 0) {
       this.buildViaductSupports(track);
-      this.buildHarborTunnel(track, textures);
     } else if (stage === 1) {
+      this.buildHarborTunnel(track, textures);
+    } else if (stage === 2) {
       this.buildGrassVerges(track, textures);
       this.buildCornerChevrons(track, textures);
+    } else if (stage === 3) {
       const distantResult = this.buildDistantSkyline(track, textures);
       this.distantTowersMesh = distantResult.mesh;
       this.maxDistantTowers = distantResult.count;
       this.setSkylineDensity(this.pendingSkylineRatio);
-    } else if (stage === 2) {
-      this.buildModularBuildings(track, textures);
-    } else if (stage === 3) {
-      this.buildCommercialDistrict(track, textures);
-      this.buildGasStations(track);
     } else if (stage === 4) {
+      this.buildModularBuildings(track, textures);
+    } else if (stage === 5) {
+      this.buildCommercialDistrict(track, textures);
+    } else if (stage === 6) {
+      this.buildGasStations(track);
       this.buildOverpassBridge(track, Math.floor(track.points.length * 0.08));
       this.buildOverpassBridge(track, Math.floor(track.points.length * 0.36));
       this.buildOverpassBridge(track, Math.floor(track.points.length * 0.88));
+    } else if (stage === 7) {
       this.buildBillboards(track, textures);
-    } else if (stage === 5) {
+      this.buildTrafficSignals(track);
+    } else if (stage === 8) {
       this.buildVegetation(track);
       this.setVegetationDensity(this.pendingVegetationRatio);
-      this.buildTrafficSignals(track);
       this.buildStreetFurniture(track, textures);
       this.buildStreetLamps(track);
     }
@@ -384,9 +406,9 @@ export class WorldMesh {
   }
 
   public setWetReflectionStrength(strength: number): void {
-    this.roadMat.envMapIntensity = 1.24 * strength;
-    this.lampPoolCoolMat.opacity = THREE.MathUtils.clamp(0.11 + strength * 0.09, 0.12, 0.24);
-    this.lampPoolWarmMat.opacity = THREE.MathUtils.clamp(0.13 + strength * 0.10, 0.14, 0.27);
+    this.roadMat.envMapIntensity = 0.42 * (0.7 + 0.3 * strength);
+    this.lampPoolCoolMat.opacity = THREE.MathUtils.clamp(0.10 + strength * 0.06, 0.10, 0.18);
+    this.lampPoolWarmMat.opacity = THREE.MathUtils.clamp(0.12 + strength * 0.07, 0.12, 0.21);
     this.buildingMats.forEach((m) => {
       m.envMapIntensity = 0.54 * strength;
     });
@@ -396,15 +418,15 @@ export class WorldMesh {
     this.lastEnvPreset = { preset, wetStrength, fogDensity };
     this.waterfrontWater.applyEnvironment(preset, fogDensity);
 
-    this.roadMat.envMapIntensity = 1.24 * wetStrength * preset.roadEnvIntensityScale;
+    this.roadMat.envMapIntensity = 0.42 * (0.7 + 0.3 * wetStrength) * preset.roadEnvIntensityScale;
     this.roadMat.metalness = preset.roadMetalness;
 
     const poolActive = preset.streetLightsActive && preset.lampPoolOpacityScale > 0.02;
     this.lampPoolCoolMat.opacity = poolActive
-      ? THREE.MathUtils.clamp((0.11 + wetStrength * 0.09) * preset.lampPoolOpacityScale, 0, 0.24)
+      ? THREE.MathUtils.clamp((0.10 + wetStrength * 0.06) * preset.lampPoolOpacityScale, 0, 0.18)
       : 0;
     this.lampPoolWarmMat.opacity = poolActive
-      ? THREE.MathUtils.clamp((0.13 + wetStrength * 0.10) * preset.lampPoolOpacityScale, 0, 0.27)
+      ? THREE.MathUtils.clamp((0.12 + wetStrength * 0.07) * preset.lampPoolOpacityScale, 0, 0.21)
       : 0;
     this.lampPoolCoolMat.visible = poolActive;
     this.lampPoolWarmMat.visible = poolActive;
@@ -1073,8 +1095,21 @@ export class WorldMesh {
     ];
     this.disposables.push(...archetypeGeos);
 
+    // Single-pass bucketing for building archetypes, setbacks & spires
+    const archetypeBuckets: [BuildingRec[], BuildingRec[], BuildingRec[]] = [[], [], []];
+    const setbacks: BuildingRec[] = [];
+    const spires: BuildingRec[] = [];
+    let ledgeTotal = 0;
+    for (let i = 0; i < records.length; i++) {
+      const rec = records[i];
+      archetypeBuckets[rec.archetype].push(rec);
+      if (rec.hasSetback) setbacks.push(rec);
+      if (rec.hasSpire) spires.push(rec);
+      ledgeTotal += Math.min(5, Math.max(1, Math.floor(rec.h / 10)));
+    }
+
     for (let a = 0; a < 3; a++) {
-      const subset = records.filter((r) => r.archetype === a);
+      const subset = archetypeBuckets[a];
       if (subset.length === 0) continue;
       const texSet = textures.buildings[a];
       const mat = new THREE.MeshStandardMaterial({
@@ -1113,20 +1148,14 @@ export class WorldMesh {
     const columnCount = records.length * 4;
     const columnMesh = new THREE.InstancedMesh(unitBox, frameMat, columnCount);
 
-    let ledgeTotal = 0;
-    records.forEach((b) => {
-      ledgeTotal += Math.min(5, Math.max(1, Math.floor(b.h / 10)));
-    });
     const ledgeMesh = new THREE.InstancedMesh(unitBox, frameMat, Math.max(1, ledgeTotal));
     const podiumMesh = new THREE.InstancedMesh(unitBox, awningMat, records.length);
-    const setbacks = records.filter((r) => r.hasSetback);
     const penthouseMesh = new THREE.InstancedMesh(unitBox, frameMat, Math.max(1, setbacks.length));
     // Geometric architectural depth: protruding street-facing vertical facade bay fins + rooftop HVAC mechanical units
     const bayMesh = new THREE.InstancedMesh(unitBox, frameMat, Math.max(1, records.length * 2));
     const hvacMesh = new THREE.InstancedMesh(unitBox, awningMat, Math.max(1, records.length * 2));
     const neonTrimMesh = new THREE.InstancedMesh(unitBox, neonTrimMat, records.length);
 
-    const spires = records.filter((r) => r.hasSpire);
     const spireGeo = new THREE.CylinderGeometry(0.08, 0.28, 1, 6);
     const spireMesh = new THREE.InstancedMesh(spireGeo, spireMat, Math.max(1, spires.length));
     const beaconGeo = new THREE.BoxGeometry(0.45, 0.45, 0.45);
@@ -1782,10 +1811,15 @@ export class WorldMesh {
       this.group.add(m);
     });
 
-    // Storefront illuminated window/signage planes grouped across all 12 textures
+    // Storefront illuminated window/signage planes grouped in a single pass across all 12 textures
+    const shopBuckets: ShopRec[][] = storefronts.map(() => []);
+    for (let i = 0; i < records.length; i++) {
+      const rec = records[i];
+      shopBuckets[rec.texIdx]?.push(rec);
+    }
     storefronts.forEach((tex, texIdx) => {
-      const subset = records.filter((r) => r.texIdx === texIdx);
-      if (subset.length === 0) return;
+      const subset = shopBuckets[texIdx];
+      if (!subset || subset.length === 0) return;
       const mat = new THREE.MeshStandardMaterial({
         map: tex,
         emissive: 0xffffff,

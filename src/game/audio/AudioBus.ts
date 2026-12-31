@@ -152,6 +152,14 @@ export class AudioBus {
     }
   }
 
+  public setSfxVolume(volume: number): void {
+    this.setMasterVolume(volume);
+  }
+
+  public getSfxVolume(): number {
+    return this.masterVolume;
+  }
+
   public setMuted(muted: boolean): void {
     this.muted = muted;
     if (this.disposed) return;

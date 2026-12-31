@@ -30,6 +30,7 @@ interface MainMenuProps {
   difficulty: RaceDifficulty;
   totalLengthMeters: number;
   audioMuted: boolean;
+  sfxVolume: number;
   musicVolume: number;
   headlightMode: 'low' | 'high';
   onChangeMode: (mode: GameScreenMode) => void;
@@ -40,6 +41,7 @@ interface MainMenuProps {
   onCycleQuality: () => void;
   onSelectQuality: (quality: GraphicsQuality) => void;
   onToggleAudio: () => void;
+  onChangeSfxVolume: (volume: number) => void;
   onChangeMusicVolume: (volume: number) => void;
   onToggleHeadlights: () => void;
   onOrbitGarage: (dx: number, dy: number) => void;
@@ -85,6 +87,7 @@ export function MainMenu({
   difficulty,
   totalLengthMeters,
   audioMuted,
+  sfxVolume,
   musicVolume,
   headlightMode,
   onChangeMode,
@@ -95,6 +98,7 @@ export function MainMenu({
   onCycleQuality,
   onSelectQuality,
   onToggleAudio,
+  onChangeSfxVolume,
   onChangeMusicVolume,
   onToggleHeadlights,
   onOrbitGarage,
@@ -473,6 +477,31 @@ export function MainMenu({
                       }`}
                     />
                   </button>
+                </div>
+
+                <div className="rounded-xl border border-white/14 bg-white/5 px-3.5 py-2.5">
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <label
+                      htmlFor="sfx-volume-slider"
+                      className="text-[10px] font-bold tracking-wider text-slate-300 uppercase"
+                    >
+                      Efectos y Motor (SFX)
+                    </label>
+                    <span className="hud-mono text-xs font-bold text-orange-300">
+                      {audioMuted ? 'Mute' : `${Math.round(sfxVolume * 100)}%`}
+                    </span>
+                  </div>
+                  <input
+                    id="sfx-volume-slider"
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={Math.round(sfxVolume * 100)}
+                    onChange={(e) => onChangeSfxVolume(Number(e.target.value) / 100)}
+                    className="h-1.5 w-full cursor-pointer accent-orange-500"
+                    aria-label="Volumen de efectos y motor"
+                  />
                 </div>
 
                 <div className="rounded-xl border border-white/14 bg-white/5 px-3.5 py-2.5">

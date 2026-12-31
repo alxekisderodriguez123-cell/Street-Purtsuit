@@ -360,7 +360,6 @@ export function createNightCityEnvironment(renderer: THREE.WebGLRenderer): THREE
   addPanel(0, 16, -2, 5.5, 22, 0x9dbbe0, 0.78);
 
   const pmrem = new THREE.PMREMGenerator(renderer);
-  pmrem.compileEquirectangularShader();
   const target = pmrem.fromScene(envScene, 0.05);
 
   envScene.traverse((obj) => {

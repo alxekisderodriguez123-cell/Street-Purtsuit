@@ -485,7 +485,7 @@ export interface StagedTextureBuilder {
 
 /**
  * Creates core DataTexture handles instantaneously (< 0.5 ms) and dispatches heavy
- * pixel generation (wet asphalt 1024x1024, puddle roughness, Sobel normal map, barrier,
+ * pixel generation (dry matte asphalt 1024x1024, aggregate roughness, Sobel normal map, barrier,
  * sidewalk, grass) to a background Web Worker (with clean synchronous fallback if unavailable).
  * Secondary textures (buildings, billboards, storefronts) build in granular single-item batches,
  * and every populated texture is queued for incremental `renderer.initTexture()`.
@@ -499,7 +499,7 @@ export function createStagedProceduralTextures(
 
   // Instant 2x2 DataTexture shells (upgraded in place without material rebuilds)
   const roadMap = makeFilteredDataTexture(
-    fillSolid2x2(24, 30, 40),
+    fillSolid2x2(28, 33, 42),
     2,
     2,
     THREE.SRGBColorSpace,
@@ -508,7 +508,7 @@ export function createStagedProceduralTextures(
     aniso
   );
   const roadRoughnessMap = makeFilteredDataTexture(
-    fillSolid2x2(158, 158, 158),
+    fillSolid2x2(216, 216, 216),
     2,
     2,
     THREE.NoColorSpace,
@@ -815,25 +815,38 @@ export function createStagedProceduralTextures(
   };
 
   let completedBatches = 0;
-  const totalDeferredBatches = 7;
+  const billboardSpecs: ReadonlyArray<[string, string, string, string, string]> = [
+    ['MIDTOWN LIVE', 'BROADWAY STAGE', '#1e1b4b', '#0f172a', '#f59e0b'],
+    ['ROAST NYC', 'ESPRESSO BAR', '#2b1914', '#141112', '#fbbf24'],
+    ['ATELIER 5TH', 'AUTUMN EDIT', '#14212e', '#0f172a', '#f8fafc'],
+    ['METRO CINEMA', 'NOW PLAYING', '#2d1220', '#111420', '#fb7185'],
+    ['PULSE AUDIO', 'STUDIO PRO', '#0c2334', '#0b1322', '#38bdf8'],
+    ['SKYLINE HOTEL', 'MANHATTAN', '#172520', '#0f1722', '#34d399'],
+  ];
+  const storefrontSpecs: ReadonlyArray<[string, string, string, string, string, string]> = [
+    ['ROAST & CO', '#f59e0b', 'rgba(255, 212, 148, 0.90)', '#2c221f', '#1a1412', 'COFFEE · BAKERY'],
+    ['BISTRO 48', '#fb7185', 'rgba(255, 198, 142, 0.88)', '#2a1f22', '#1c1216', 'DINING · BAR'],
+    ['24H MART', '#22c55e', 'rgba(232, 245, 233, 0.86)', '#1f262e', '#0d1b14', 'OPEN ALL NIGHT'],
+    ['FRESH MARKET', '#10b981', 'rgba(244, 248, 224, 0.84)', '#22282d', '#10201a', 'GROCERY · PRODUCE'],
+    ['ATELIER NYC', '#e2e8f0', 'rgba(245, 242, 235, 0.90)', '#1c1f26', '#0e1116', 'APPAREL · DESIGN'],
+    ['METRO BURGER', '#ef4444', 'rgba(255, 218, 152, 0.92)', '#2a1d1d', '#241010', 'FAST FOOD · 24H'],
+    ['GRAND HOTEL', '#fbbf24', 'rgba(255, 224, 166, 0.88)', '#25262e', '#17181f', 'LOBBY · LOUNGE'],
+    ['RAMEN HOUSE', '#f97316', 'rgba(255, 190, 118, 0.90)', '#251c19', '#1e1310', 'NOODLES · LATE NIGHT'],
+    ['MIDTOWN PLAZA', '#38bdf8', 'rgba(220, 236, 250, 0.86)', '#1e2634', '#0f1a29', 'SHOPPING · SERVICES'],
+    ['PHARMACY & DELI', '#06b6d4', 'rgba(228, 246, 252, 0.85)', '#202630', '#0d1d24', 'HEALTH · ESSENTIALS'],
+    ['BROADWAY BANK', '#60a5fa', 'rgba(224, 235, 250, 0.82)', '#232833', '#101829', 'COMMERCIAL OFFICES'],
+    ['CORNER DINER', '#eab308', 'rgba(255, 222, 160, 0.90)', '#2b2420', '#1d1612', 'BREAKFAST · 24 HOURS'],
+  ];
+  const totalDeferredBatches = 4 + billboardSpecs.length + storefrontSpecs.length; // 22 granular steps
 
   const buildBatch = (batchIndex: number): void => {
     if (disposed) return;
-    if (batchIndex === 0) {
-      buildings[0] = buildBuildingTextureSet(0, aniso);
-      queueUpload(buildings[0].map);
-      queueUpload(buildings[0].emissiveMap);
-      queueUpload(buildings[0].roughnessMap);
-    } else if (batchIndex === 1) {
-      buildings[1] = buildBuildingTextureSet(1, aniso);
-      queueUpload(buildings[1].map);
-      queueUpload(buildings[1].emissiveMap);
-      queueUpload(buildings[1].roughnessMap);
-    } else if (batchIndex === 2) {
-      buildings[2] = buildBuildingTextureSet(2, aniso);
-      queueUpload(buildings[2].map);
-      queueUpload(buildings[2].emissiveMap);
-      queueUpload(buildings[2].roughnessMap);
+    if (batchIndex >= 0 && batchIndex <= 2) {
+      const a = batchIndex as 0 | 1 | 2;
+      buildings[a] = buildBuildingTextureSet(a, aniso);
+      queueUpload(buildings[a].map);
+      queueUpload(buildings[a].emissiveMap);
+      queueUpload(buildings[a].roughnessMap);
     } else if (batchIndex === 3) {
       const [chC, chCtx] = makeCanvas(128, 64);
       chCtx.fillStyle = '#18181b';
@@ -852,45 +865,17 @@ export function createStagedProceduralTextures(
       chevronMap.anisotropy = aniso;
       textures.chevronMap = chevronMap;
       queueUpload(chevronMap);
-    } else if (batchIndex === 4) {
-      const list = [
-        buildBillboardTexture('MIDTOWN LIVE', 'BROADWAY STAGE', '#1e1b4b', '#0f172a', '#f59e0b', aniso),
-        buildBillboardTexture('ROAST NYC', 'ESPRESSO BAR', '#2b1914', '#141112', '#fbbf24', aniso),
-        buildBillboardTexture('ATELIER 5TH', 'AUTUMN EDIT', '#14212e', '#0f172a', '#f8fafc', aniso),
-        buildBillboardTexture('METRO CINEMA', 'NOW PLAYING', '#2d1220', '#111420', '#fb7185', aniso),
-        buildBillboardTexture('PULSE AUDIO', 'STUDIO PRO', '#0c2334', '#0b1322', '#38bdf8', aniso),
-        buildBillboardTexture('SKYLINE HOTEL', 'MANHATTAN', '#172520', '#0f1722', '#34d399', aniso),
-      ];
-      for (const b of list) {
-        billboards.push(b);
-        queueUpload(b);
-      }
-    } else if (batchIndex === 5) {
-      const list = [
-        makeStorefrontTexture('ROAST & CO', '#f59e0b', 'rgba(255, 212, 148, 0.90)', '#2c221f', '#1a1412', 'COFFEE · BAKERY', aniso),
-        makeStorefrontTexture('BISTRO 48', '#fb7185', 'rgba(255, 198, 142, 0.88)', '#2a1f22', '#1c1216', 'DINING · BAR', aniso),
-        makeStorefrontTexture('24H MART', '#22c55e', 'rgba(232, 245, 233, 0.86)', '#1f262e', '#0d1b14', 'OPEN ALL NIGHT', aniso),
-        makeStorefrontTexture('FRESH MARKET', '#10b981', 'rgba(244, 248, 224, 0.84)', '#22282d', '#10201a', 'GROCERY · PRODUCE', aniso),
-        makeStorefrontTexture('ATELIER NYC', '#e2e8f0', 'rgba(245, 242, 235, 0.90)', '#1c1f26', '#0e1116', 'APPAREL · DESIGN', aniso),
-        makeStorefrontTexture('METRO BURGER', '#ef4444', 'rgba(255, 218, 152, 0.92)', '#2a1d1d', '#241010', 'FAST FOOD · 24H', aniso),
-      ];
-      for (const s of list) {
-        storefronts.push(s);
-        queueUpload(s);
-      }
-    } else if (batchIndex === 6) {
-      const list = [
-        makeStorefrontTexture('GRAND HOTEL', '#fbbf24', 'rgba(255, 224, 166, 0.88)', '#25262e', '#17181f', 'LOBBY · LOUNGE', aniso),
-        makeStorefrontTexture('RAMEN HOUSE', '#f97316', 'rgba(255, 190, 118, 0.90)', '#251c19', '#1e1310', 'NOODLES · LATE NIGHT', aniso),
-        makeStorefrontTexture('MIDTOWN PLAZA', '#38bdf8', 'rgba(220, 236, 250, 0.86)', '#1e2634', '#0f1a29', 'SHOPPING · SERVICES', aniso),
-        makeStorefrontTexture('PHARMACY & DELI', '#06b6d4', 'rgba(228, 246, 252, 0.85)', '#202630', '#0d1d24', 'HEALTH · ESSENTIALS', aniso),
-        makeStorefrontTexture('BROADWAY BANK', '#60a5fa', 'rgba(224, 235, 250, 0.82)', '#232833', '#101829', 'COMMERCIAL OFFICES', aniso),
-        makeStorefrontTexture('CORNER DINER', '#eab308', 'rgba(255, 222, 160, 0.90)', '#2b2420', '#1d1612', 'BREAKFAST · 24 HOURS', aniso),
-      ];
-      for (const s of list) {
-        storefronts.push(s);
-        queueUpload(s);
-      }
+    } else if (batchIndex >= 4 && batchIndex < 4 + billboardSpecs.length) {
+      const [title, sub, top, bot, accent] = billboardSpecs[batchIndex - 4];
+      const tex = buildBillboardTexture(title, sub, top, bot, accent, aniso);
+      billboards.push(tex);
+      queueUpload(tex);
+    } else if (batchIndex >= 4 + billboardSpecs.length && batchIndex < totalDeferredBatches) {
+      const idx = batchIndex - 4 - billboardSpecs.length;
+      const [name, accent, glow, facade, signBg, sub] = storefrontSpecs[idx];
+      const tex = makeStorefrontTexture(name, accent, glow, facade, signBg, sub, aniso);
+      storefronts.push(tex);
+      queueUpload(tex);
     }
     completedBatches = Math.max(completedBatches, batchIndex + 1);
   };

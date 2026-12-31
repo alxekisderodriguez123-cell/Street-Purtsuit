@@ -7,10 +7,11 @@ import type {
   OfficerWeaponState,
   PoliceAiState,
   PoliceTacticalRole,
+  TrackProgressInfo,
   VehicleInput,
   VehiclePhysicsState,
 } from '../types';
-import type { TrackLayout } from '../world/TrackLayout';
+import { createEmptyProgressInfo, type TrackLayout } from '../world/TrackLayout';
 import type { EscalationTierConfig } from './PursuitConfig';
 
 function clamp(v: number, min: number, max: number): number {
@@ -93,6 +94,7 @@ export class PoliceAI {
   private roundsLeftInBurst = 0;
 
   private readonly outInput: VehicleInput = { steer: 0, throttle: 0, brake: 0, handbrake: 0 };
+  private readonly progressScratch: TrackProgressInfo = createEmptyProgressInfo();
 
   constructor(id: string, role: PoliceTacticalRole) {
     this.id = id;
@@ -160,7 +162,7 @@ export class PoliceAI {
     const roadHalfWidth =
       ctx.policeHalfWidthRoad !== undefined && ctx.policeHalfWidthRoad > 0
         ? ctx.policeHalfWidthRoad
-        : track.getProgressInfo(policeState.x, policeState.z, ctx.trackHint).halfWidth;
+        : track.getProgressInfoInto(policeState.x, policeState.z, this.progressScratch, ctx.trackHint).halfWidth;
     const maxSafeLat = Math.max(2.6, roadHalfWidth - policeHalfWidth - 1.25);
 
     // --- 1. AI Behavioral State Transitions ---

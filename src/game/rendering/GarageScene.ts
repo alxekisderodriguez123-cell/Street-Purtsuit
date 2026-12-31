@@ -18,7 +18,8 @@ export class GarageScene {
   public readonly scene: THREE.Scene;
   public readonly camera: THREE.PerspectiveCamera;
   public readonly turntable = new THREE.Group();
-  public readonly pmremEnv: THREE.WebGLRenderTarget;
+  public pmremEnv: THREE.WebGLRenderTarget | null = null;
+  private pmremReady = false;
 
   private orbitYaw = DEFAULT_ORBIT_YAW;
   private orbitPitch = DEFAULT_ORBIT_PITCH;
@@ -37,14 +38,6 @@ export class GarageScene {
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x0c1118);
     this.scene.fog = new THREE.FogExp2(0x0c1118, 0.028);
-
-    // Neutral studio-industrial PMREM reflections so metallic orange reads vividly & accurately
-    const pmremGen = new THREE.PMREMGenerator(renderer);
-    const roomEnv = new RoomEnvironment();
-    this.pmremEnv = pmremGen.fromScene(roomEnv, 0.04);
-    roomEnv.dispose();
-    pmremGen.dispose();
-    this.scene.environment = this.pmremEnv.texture;
     this.scene.environmentIntensity = 0.78;
 
     this.camera = new THREE.PerspectiveCamera(44, Math.max(0.5, aspect), 0.2, 60);
@@ -59,7 +52,7 @@ export class GarageScene {
     keyLight.position.set(5.8, 9.2, 6.5);
     if (!isSoftwareGl) {
       keyLight.castShadow = true;
-      keyLight.shadow.mapSize.set(1024, 1024);
+      keyLight.shadow.mapSize.set(512, 512);
       keyLight.shadow.camera.near = 2;
       keyLight.shadow.camera.far = 28;
       const d = 6.5;
@@ -370,10 +363,40 @@ export class GarageScene {
     this.updateCameraTransform(false);
   }
 
+  public isEnvironmentReady(): boolean {
+    return this.pmremReady;
+  }
+
+  /**
+   * Lazily generates the studio-industrial PMREM reflection map after first paint
+   * so app startup never blocks on RoomEnvironment cubemap baking.
+   */
+  public ensureEnvironment(renderer: THREE.WebGLRenderer): boolean {
+    if (this.pmremReady) return false;
+    this.pmremReady = true;
+    const pmremGen = new THREE.PMREMGenerator(renderer);
+    const roomEnv = new RoomEnvironment();
+    this.pmremEnv = pmremGen.fromScene(roomEnv, 0.04);
+    roomEnv.dispose();
+    pmremGen.dispose();
+    this.scene.environment = this.pmremEnv.texture;
+    return true;
+  }
+
+  public setQualityShadows(enabled: boolean, mapSize: number): void {
+    this.keyLight.castShadow = enabled;
+    if (enabled && (this.keyLight.shadow.mapSize.width !== mapSize || this.keyLight.shadow.mapSize.height !== mapSize)) {
+      this.keyLight.shadow.mapSize.set(mapSize, mapSize);
+      this.keyLight.shadow.map?.dispose();
+      this.keyLight.shadow.map = null;
+    }
+  }
+
   public dispose(): void {
     this.keyLight.shadow.map?.dispose();
     this.keyLight.shadow.map = null;
-    this.pmremEnv.dispose();
+    this.pmremEnv?.dispose();
+    this.pmremEnv = null;
     this.disposables.forEach((d) => d.dispose());
   }
 }

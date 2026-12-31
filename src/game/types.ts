@@ -246,17 +246,27 @@ export interface TrackProgressInfo {
 
 export interface PerfDiagnostics {
   readonly frameMs: number;
+  readonly p50FrameMs: number;
+  readonly p95FrameMs: number;
+  readonly p99FrameMs: number;
   readonly maxFrameMs: number;
   readonly fps: number;
   readonly onePercentLowFps: number;
+  readonly framesOver16_67ms: number;
+  readonly framesOver33_33ms: number;
+  readonly longTasksOver50ms: number;
   readonly physicsMs: number;
   readonly physicsSubsteps: number;
   readonly aiMs: number;
+  readonly renderMs: number;
+  readonly audioMs: number;
   readonly drawCalls: number;
   readonly triangles: number;
   readonly geometries: number;
+  readonly textures: number;
   readonly activeEntities: number;
   readonly gpuMs: number | null;
+  readonly jsHeapUsedMb: number | null;
 }
 
 export interface HudSnapshot {
@@ -290,6 +300,7 @@ export interface HudSnapshot {
   minimapBlips: MiniMapBlip[];
   audioEnabled: boolean;
   audioMuted: boolean;
+  sfxVolume: number;
   musicVolume: number;
   perf?: PerfDiagnostics;
   activeControls: {

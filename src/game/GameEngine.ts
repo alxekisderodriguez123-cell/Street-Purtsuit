@@ -7,12 +7,20 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import {
   AudioBus,
   ProceduralCollisionAudio,
+  ProceduralEngineAudio,
+  ProceduralSirenAudio,
+  ProceduralTireAudio,
+  ProceduralWeaponAudio,
+  ProceduralWindAudio,
   RaceMusicPlayer,
+  getEngineAudioProfile,
+  type DrivingAudioTelemetry,
+  type EngineAudioProfileId,
 } from './audio';
 import { ChaseCamera } from './camera/ChaseCamera';
 import { GRAPHICS_PRESETS, detectSoftwareWebGL, inspectWebGLRenderer } from './config/graphicsConfig';
 import { DEFAULT_VEHICLE_CONFIG } from './config/vehicleConfig';
-import { PerfMonitor } from './debug/PerfMonitor';
+import { PerfMonitor, type PerfSnapshot } from './debug/PerfMonitor';
 import { getEnvironmentPreset, type EnvironmentPresetId } from './environment/EnvironmentPresets';
 import { InputManager, type TouchAction } from './input/InputManager';
 import { VehiclePhysics } from './physics/VehiclePhysics';
@@ -216,6 +224,17 @@ export class GameEngine {
   private readonly activeTrafficIdSet = new Set<string>();
   private readonly staleIds: string[] = [];
   private readonly tmpMuzzleVec = new THREE.Vector3();
+  private readonly tmpMuzzleOut = { x: 0, y: 0, z: 0 };
+  private readonly resolveMuzzleBound = (unitId: string): { x: number; y: number; z: number } | null => {
+    const entry = this.activePoliceMeshes.get(unitId);
+    if (!entry) return null;
+    const pos = entry.mesh.getMuzzleWorldPosition(this.tmpMuzzleVec);
+    if (!pos) return null;
+    this.tmpMuzzleOut.x = pos.x;
+    this.tmpMuzzleOut.y = pos.y;
+    this.tmpMuzzleOut.z = pos.z;
+    return this.tmpMuzzleOut;
+  };
   private readonly prevRacerPoses = new Map<string, RenderPoseOverride>();
   private readonly prevPolicePoses = new Map<string, RenderPoseOverride>();
   private readonly prevTrafficPoses = new Map<string, RenderPoseOverride>();
@@ -239,8 +258,6 @@ export class GameEngine {
   private worldCoreReady = false;
   private worldInitialized = false;
   private worldCoreStep = 0;
-  private worldBgStep = 0;
-  private worldCoreStartTs = 0;
   private worldTextureBatchIdx = 0;
   private worldMeshStageIdx = 0;
   private firstFrameRenderedForMode = false;
@@ -291,6 +308,7 @@ export class GameEngine {
   private lastMenuRenderTs = 0;
   private accumulator = 0;
   private hudTimer = 0;
+  private hudMemoryTickCounter = 0;
   private totalTimeSec = 0;
   private fpsSamples = 0;
   private fpsAccum = 0;
@@ -300,20 +318,18 @@ export class GameEngine {
   private lastLampScanZ = 1e9;
   private worldAnimTimer = 0;
 
-  // Lightweight dev-only performance diagnostics ring buffer (zero overhead in prod)
-  private readonly frameMsRing = new Float32Array(120);
-  private readonly frameMsSortScratch = new Float32Array(120);
-  private frameRingCursor = 0;
-  private frameRingCount = 0;
+  // Unconditional lightweight diagnostics (backed by PerfMonitor fixed Float32Array ring buffers)
   private lastPhysicsMs = 0;
   private lastPhysicsSubsteps = 0;
-  private lastAvgFrameMs = 16.6;
-  private lastMaxFrameMs = 16.6;
-  private lastOnePercentLowFps = 60;
+  private lastRenderMs = 0;
+  private lastAudioMs = 0;
   private lastGpuMs: number | null = null;
+  private lastNearestPoliceDist = Infinity;
+  private pendingShotsCount = 0;
+  private pendingShotMinDist = Infinity;
+  private pendingHitsCount = 0;
 
   private elapsedRunSec = 0;
-  private runStarted = false;
   private finished = false;
   private finishTimeSec: number | null = null;
   private topSpeedKmh = 0;
@@ -338,13 +354,55 @@ export class GameEngine {
   private readonly pickedLampIndices = new Int32Array(MAX_DYNAMIC_STREET_LIGHTS);
   private readonly pickedLampDists = new Float32Array(MAX_DYNAMIC_STREET_LIGHTS);
 
-  // Impact-only Web Audio + ACE Music race soundtrack (initialized on first user gesture)
+  // Restored zero-allocation procedural racing audio suite + ACE Music race soundtrack
   private audioBus: AudioBus | null = null;
+  private engineAudio: ProceduralEngineAudio | null = null;
+  private tireAudio: ProceduralTireAudio | null = null;
+  private windAudio: ProceduralWindAudio | null = null;
+  private sirenAudio: ProceduralSirenAudio | null = null;
+  private weaponAudio: ProceduralWeaponAudio | null = null;
   private collisionAudio: ProceduralCollisionAudio | null = null;
+  private engineAudioProfileId: EngineAudioProfileId = PLAYER_EXOTIC_SPEC.audioProfileId;
   private readonly raceMusic = new RaceMusicPlayer();
   private audioMuted = false;
+  private sfxVolume = 0.78;
   private audioInitialized = false;
   private audioUnlockPromise: Promise<void> | null = null;
+
+  private readonly drivingTelemetry: DrivingAudioTelemetry = {
+    rpm: 950,
+    maxRpm: 7600,
+    idleRpm: 950,
+    throttle: 0,
+    brake: 0,
+    handbrake: 0,
+    speedMs: 0,
+    longAccel: 0,
+    gear: 1,
+    reversing: false,
+    shiftPopTimer: 0,
+    isDrifting: false,
+    isOverturned: false,
+    localForwardSpeed: 0,
+    localLateralSpeed: 0,
+    latAccel: 0,
+    frontSteerAngle: 0,
+    bodySlipAngleDeg: 0,
+    frontGrip: 1,
+    rearGrip: 1,
+    driftIntensity: 0,
+    wheelRadius: DEFAULT_VEHICLE_CONFIG.wheelRadius,
+    wheelSlipRatios: [0, 0, 0, 0],
+    wheelAngularVelocities: [0, 0, 0, 0],
+    wheelsGroundedCount: 4,
+    surface: 'asphalt',
+    rollAngle: 0,
+    activeCollision: false,
+    collisionCount: 0,
+    impactSeverity: 0,
+    impactSpeed: 0,
+    impactSource: 'none',
+  };
 
   private readonly handleFirstGestureBound = () => {
     this.raceMusic.unlockFromGesture();
@@ -362,7 +420,7 @@ export class GameEngine {
       this.hudTimer = 0;
       this.fpsAccum = 0;
       this.fpsSamples = 0;
-      this.collisionAudio?.silenceScrape();
+      this.silenceGameplayAudio();
       this.raceMusic.setVisibilityPaused(true);
       if (this.audioBus) {
         void this.audioBus.suspend();
@@ -513,7 +571,7 @@ export class GameEngine {
   }
 
   /**
-   * Advances world initialization across small, time-budgeted steps (~2-4 ms per frame)
+   * Advances world initialization across small, time-budgeted steps (~2-3 ms per frame),
    * separating CPU generation, Web Worker transfers, GPU texture uploads, and shader compile.
    */
   private advanceWorldInitPipeline(): void {
@@ -522,10 +580,15 @@ export class GameEngine {
     const FRAME_BUDGET_MS = 3.2;
 
     if (!this.worldCoreReady) {
+      let stepsExecuted = 0;
       while (!this.worldCoreReady) {
+        // Yield BEFORE starting another heavy step if this frame already spent its budget
+        if (stepsExecuted > 0 && performance.now() - frameBudgetStart >= FRAME_BUDGET_MS) {
+          return;
+        }
+        stepsExecuted += 1;
         const step = this.worldCoreStep;
         if (step === 0) {
-          this.worldCoreStartTs = performance.now();
           this.perfMonitor.begin('worldInitTotal');
           this.perfMonitor.begin('worldInitCore');
           const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
@@ -602,10 +665,15 @@ export class GameEngine {
           this.worldCoreStep = 3;
         } else if (step === 3) {
           this.perfMonitor.begin('worldMeshCore');
-          this.worldMesh!.finishCoreStage();
+          this.worldMesh!.advanceCoreStage();
           this.perfMonitor.end('worldMeshCore', 16);
           this.worldCoreStep = 4;
         } else if (step === 4) {
+          this.perfMonitor.begin('worldMeshCore');
+          this.worldMesh!.advanceCoreStage();
+          this.perfMonitor.end('worldMeshCore', 16);
+          this.worldCoreStep = 5;
+        } else if (step === 5) {
           // Prepare at most 1 remaining fleet vehicle mesh per frame
           let builtOne = false;
           for (let i = 0; i < PLAYABLE_VEHICLES.length; i++) {
@@ -620,13 +688,14 @@ export class GameEngine {
             }
           }
           if (!builtOne || this.fleetMeshes.size >= PLAYABLE_VEHICLES.length) {
-            this.worldCoreStep = 5;
+            this.worldCoreStep = 6;
           }
-        } else if (step === 5) {
+          return;
+        } else if (step === 6) {
           const builder = this.stagedTextureBuilder;
           if (builder) {
-            const waitedMs = performance.now() - this.worldCoreStartTs;
-            if (!builder.isCoreCpuReady() && (!builder.usesWorker || waitedMs > 240)) {
+            // Only generate synchronously if Web Workers are unavailable or errored
+            if (!builder.isCoreCpuReady() && !builder.usesWorker) {
               this.perfMonitor.begin('textureCpuGen');
               builder.ensureRoadFallbackIfNeeded();
               builder.ensureRoadsideFallbackIfNeeded();
@@ -637,16 +706,17 @@ export class GameEngine {
               this.perfMonitor.begin('textureGpuUpload');
               this.renderer.initTexture(tex);
               this.perfMonitor.end('textureGpuUpload', 12);
-            } else if (builder.isCoreCpuReady()) {
-              this.worldCoreStep = 6;
+              return; // At most 1 GPU texture upload per frame
+            }
+            if (builder.isCoreCpuReady()) {
+              this.worldCoreStep = 7;
             } else {
-              // Worker still transferring; yield frame without blocking main thread
-              return;
+              return; // Worker running off-thread; yield frame without blocking main thread
             }
           } else {
-            this.worldCoreStep = 6;
+            this.worldCoreStep = 7;
           }
-        } else if (step === 6) {
+        } else if (step === 7) {
           this.worldCoreReady = true;
           this.applyGraphicsQuality(this.graphicsQuality);
           this.updateMoonLightRig();
@@ -657,17 +727,14 @@ export class GameEngine {
           }
           this.triggerAsyncShaderCompile();
           this.perfMonitor.end('worldInitCore', 35);
-          this.worldCoreStep = 7;
-        }
-
-        if (performance.now() - frameBudgetStart >= FRAME_BUDGET_MS) {
+          this.worldCoreStep = 8;
           return;
         }
       }
       return;
     }
 
-    // Post-reveal background streaming (buildings, billboards, storefronts, vegetation, streetlamps)
+    // Post-reveal background streaming (strictly 1 step per frame, aligned with 9 WorldMesh stages & 22 texture batches)
     if (!this.stagedTextureBuilder || !this.worldMesh) {
       this.worldInitialized = true;
       return;
@@ -677,31 +744,10 @@ export class GameEngine {
     const worldMesh = this.worldMesh;
 
     this.perfMonitor.begin('worldInitStage');
-    const bgStep = this.worldBgStep;
-    this.worldBgStep += 1;
-
-    if (bgStep === 0 && this.worldTextureBatchIdx < 4) {
-      // Building archetypes 0..2 + chevron (1 per frame)
-      this.perfMonitor.begin('textureCpuGen');
-      builder.buildBatch(this.worldTextureBatchIdx);
-      this.perfMonitor.end('textureCpuGen', 16);
-      this.worldTextureBatchIdx += 1;
-      if (this.worldTextureBatchIdx < 4) {
-        this.worldBgStep = 0; // Continue building texture sets 1 per frame
-      }
-    } else if (bgStep <= 2 && this.worldMeshStageIdx < 3) {
-      // Stages 0..2: viaduct/tunnel, grass/chevrons/skyline, modular buildings
+    if (this.worldMeshStageIdx < 2) {
+      // Stages 0..1: viaduct & harbor tunnel (only require core road/barrier textures)
       worldMesh.advanceBuildStage();
       this.worldMeshStageIdx += 1;
-      if (this.worldMeshStageIdx < 3) {
-        this.worldBgStep = 1;
-      }
-    } else if (this.worldTextureBatchIdx < builder.totalDeferredBatches) {
-      // Billboards + storefront batches (1 per frame)
-      this.perfMonitor.begin('textureCpuGen');
-      builder.buildBatch(this.worldTextureBatchIdx);
-      this.perfMonitor.end('textureCpuGen', 16);
-      this.worldTextureBatchIdx += 1;
     } else if (builder.hasPendingGpuUploads()) {
       const tex = builder.popNextGpuUpload();
       if (tex) {
@@ -709,8 +755,16 @@ export class GameEngine {
         this.renderer.initTexture(tex);
         this.perfMonitor.end('textureGpuUpload', 12);
       }
+    } else if (this.worldTextureBatchIdx < builder.totalDeferredBatches) {
+      // Texture batches 0..21: building archetypes, chevron, billboards, storefronts (1 per frame)
+      this.perfMonitor.begin('textureCpuGen');
+      builder.buildBatch(this.worldTextureBatchIdx);
+      this.perfMonitor.end('textureCpuGen', 16);
+      this.worldTextureBatchIdx += 1;
     } else if (!worldMesh.isBuildComplete()) {
+      // Remaining world stages 2..8 built with all real building/billboard/storefront textures ready
       worldMesh.advanceBuildStage();
+      this.worldMeshStageIdx += 1;
       if (worldMesh.isBuildComplete()) {
         this.updateStreetLightPool(true);
       }
@@ -726,6 +780,7 @@ export class GameEngine {
         calls: this.renderer.info.render.calls,
         triangles: this.renderer.info.render.triangles,
       });
+      this.perfMonitor.refreshJsMemory();
       this.perfMonitor.end('worldInitTotal');
     }
 
@@ -759,6 +814,24 @@ export class GameEngine {
     this.raceMusic.unlockFromGesture();
   }
 
+  private silenceGameplayAudio(): void {
+    this.engineAudio?.shutdown();
+    this.tireAudio?.silence();
+    this.windAudio?.silence();
+    this.sirenAudio?.silence();
+    this.weaponAudio?.silence();
+    this.collisionAudio?.silenceScrape();
+  }
+
+  private startGameplayAudio(): void {
+    this.engineAudio?.start();
+    this.tireAudio?.start();
+    this.windAudio?.start();
+    this.sirenAudio?.start();
+    this.weaponAudio?.start();
+    this.collisionAudio?.start();
+  }
+
   private unlockAudio(): Promise<void> {
     if (this.disposed) return Promise.resolve();
     this.raceMusic.unlockFromGesture();
@@ -768,11 +841,20 @@ export class GameEngine {
         if (this.disposed) return;
         if (!this.audioInitialized) {
           try {
-            this.audioBus = new AudioBus();
-            this.collisionAudio = new ProceduralCollisionAudio(this.audioBus);
+            const bus = new AudioBus();
+            this.audioBus = bus;
+            const spec = getVehicleSpec(this.selectedVehicleId) ?? PLAYER_EXOTIC_SPEC;
+            this.engineAudioProfileId = spec.audioProfileId;
+            this.engineAudio = new ProceduralEngineAudio(bus, getEngineAudioProfile(this.engineAudioProfileId));
+            this.tireAudio = new ProceduralTireAudio(bus);
+            this.windAudio = new ProceduralWindAudio(bus);
+            this.sirenAudio = new ProceduralSirenAudio(bus);
+            this.weaponAudio = new ProceduralWeaponAudio(bus);
+            this.collisionAudio = new ProceduralCollisionAudio(bus);
             this.collisionAudio.resetTracking(this.physics.state.collisionCount);
+            bus.setSfxVolume(this.sfxVolume);
+            bus.setMuted(this.audioMuted);
             this.audioInitialized = true;
-            this.audioBus.setMuted(this.audioMuted);
           } catch {
             return;
           }
@@ -789,8 +871,9 @@ export class GameEngine {
             await this.audioBus.suspend();
             return;
           }
-          this.collisionAudio?.start();
+          this.startGameplayAudio();
         } else {
+          this.silenceGameplayAudio();
           await this.audioBus.suspend();
         }
         this.publishHud();
@@ -816,11 +899,23 @@ export class GameEngine {
     this.raceMusic.setMasterMuted(muted);
     if (this.audioBus) {
       this.audioBus.setMuted(muted);
-      if (!muted && this.screenMode === 'race' && !this.pausedByVisibility && !document.hidden) {
-        void this.audioBus.resume();
+      if (muted) {
+        this.silenceGameplayAudio();
+      } else if (this.screenMode === 'race' && !this.pausedByVisibility && !document.hidden) {
+        void this.unlockAudio();
       }
     }
     this.publishHud();
+  }
+
+  public setSfxVolume(volume: number): void {
+    this.sfxVolume = Math.max(0, Math.min(1, volume));
+    this.audioBus?.setSfxVolume(this.sfxVolume);
+    this.publishHud();
+  }
+
+  public getSfxVolume(): number {
+    return this.sfxVolume;
   }
 
   public setMusicVolume(volume: number): void {
@@ -913,7 +1008,7 @@ export class GameEngine {
     } else {
       this.raceMusic.setRaceActive(false);
       this.mountVehicleForMode(mode);
-      this.collisionAudio?.silenceScrape();
+      this.silenceGameplayAudio();
       if (this.audioBus) {
         void this.audioBus.suspend();
       }
@@ -960,6 +1055,19 @@ export class GameEngine {
     if (this.screenMode !== 'race') {
       this.raceManager.setupRace(buildDefaultRaceConfig(this.selectedVehicleId, 3, this.difficulty));
       this.physics = this.raceManager.player.physics;
+    }
+    if (this.engineAudioProfileId !== spec.audioProfileId) {
+      this.engineAudioProfileId = spec.audioProfileId;
+      if (this.audioInitialized && this.audioBus) {
+        this.engineAudio?.dispose();
+        this.engineAudio = new ProceduralEngineAudio(
+          this.audioBus,
+          getEngineAudioProfile(this.engineAudioProfileId)
+        );
+        if (this.screenMode === 'race' && !this.audioMuted && this.audioBus.state === 'running') {
+          this.engineAudio.start();
+        }
+      }
     }
     this.mountVehicleForMode(this.screenMode);
     this.vehicleMesh.setBeamMode(this.headlightMode);
@@ -1295,6 +1403,7 @@ export class GameEngine {
 
     const shadowsOn = !this.isSoftwareGl && preset.shadowsEnabled;
     this.renderer.shadowMap.enabled = shadowsOn;
+    this.garageScene.setQualityShadows(shadowsOn, quality === 'high' ? 1024 : 512);
 
     if (!this.worldCoreReady || !this.keyLight || !this.worldMesh || !this.vehicleEffects) {
       this.handleResize();
@@ -1465,13 +1574,19 @@ export class GameEngine {
     this.chaseCamera.reset(this.physics.state, this.camera);
     this.updateMoonLightRig();
     this.elapsedRunSec = 0;
-    this.runStarted = false;
     this.finished = false;
     this.finishTimeSec = null;
     this.topSpeedKmh = 0;
     this.resetFrameTiming();
     this.collisionAudio?.resetTracking(0);
+    if (this.screenMode === 'race' && this.audioInitialized && !this.audioMuted && this.audioBus?.state === 'running') {
+      this.startGameplayAudio();
+    }
     this.publishHud();
+  }
+
+  public getPerfReport(): PerfSnapshot {
+    return this.perfMonitor.getSnapshot();
   }
 
   private handleResize(): void {
@@ -1500,6 +1615,10 @@ export class GameEngine {
     this.lastLampScanX = 1e9;
     this.lastLampScanZ = 1e9;
     this.worldAnimTimer = 0;
+    this.lastNearestPoliceDist = Infinity;
+    this.pendingShotsCount = 0;
+    this.pendingShotMinDist = Infinity;
+    this.pendingHitsCount = 0;
     this.prevRacerPoses.clear();
     this.prevPolicePoses.clear();
     this.prevTrafficPoses.clear();
@@ -1531,35 +1650,13 @@ export class GameEngine {
 
   private recordFpsSample(rawDt: number): void {
     if (rawDt > 0.0005 && rawDt < 1.0) {
+      this.perfMonitor.recordFrameInterval(rawDt * 1000);
       this.fpsAccum += 1 / rawDt;
       this.fpsSamples += 1;
-      if (import.meta.env.DEV) {
-        const ms = rawDt * 1000;
-        this.frameMsRing[this.frameRingCursor] = ms;
-        this.frameRingCursor = (this.frameRingCursor + 1) % this.frameMsRing.length;
-        if (this.frameRingCount < this.frameMsRing.length) this.frameRingCount += 1;
-      }
       if (this.fpsSamples >= 12) {
         this.currentFps = Math.round(this.fpsAccum / this.fpsSamples);
         this.fpsAccum = 0;
         this.fpsSamples = 0;
-        if (import.meta.env.DEV && this.frameRingCount >= 10) {
-          const n = this.frameRingCount;
-          let sum = 0;
-          let max = 0;
-          for (let i = 0; i < n; i++) {
-            const v = this.frameMsRing[i];
-            this.frameMsSortScratch[i] = v;
-            sum += v;
-            if (v > max) max = v;
-          }
-          const slice = this.frameMsSortScratch.subarray(0, n);
-          slice.sort();
-          const p99Ms = slice[Math.min(n - 1, Math.floor(n * 0.99))];
-          this.lastAvgFrameMs = Number((sum / n).toFixed(1));
-          this.lastMaxFrameMs = Number(max.toFixed(1));
-          this.lastOnePercentLowFps = p99Ms > 0.1 ? Math.round(1000 / p99Ms) : this.currentFps;
-        }
       }
     }
   }
@@ -1681,6 +1778,11 @@ export class GameEngine {
       this.garageScene.update(menuDt, true);
       this.renderer.render(this.garageScene.scene, this.garageScene.camera);
       this.firstFrameRenderedForMode = true;
+      if (!this.garageScene.isEnvironmentReady()) {
+        this.perfMonitor.begin('garagePmrem');
+        this.garageScene.ensureEnvironment(this.renderer);
+        this.perfMonitor.end('garagePmrem', 20);
+      }
       this.scheduleNextFrame(true);
       return;
     }
@@ -1770,7 +1872,11 @@ export class GameEngine {
     let steps = 0;
     const maxSteps = 4;
     let explosionImpact = false;
-    const physStart = import.meta.env.DEV ? performance.now() : 0;
+    this.pendingShotsCount = 0;
+    this.pendingShotMinDist = Infinity;
+    this.pendingHitsCount = 0;
+    const physStart = performance.now();
+    const playerStateNow = this.raceManager.player.physics.state;
     while (this.accumulator >= FIXED_PHYSICS_DT && steps < maxSteps) {
       // Snapshot pre-step poses right before the final expected substep for zero-GC 60 Hz interpolation
       if (this.accumulator < FIXED_PHYSICS_DT * 2 || steps === maxSteps - 1) {
@@ -1804,26 +1910,29 @@ export class GameEngine {
         }
       }
 
-      this.raceManager.step(FIXED_PHYSICS_DT, currentInput, (unitId) => {
-        const entry = this.activePoliceMeshes.get(unitId);
-        if (!entry) return null;
-        const pos = entry.mesh.getMuzzleWorldPosition(this.tmpMuzzleVec);
-        return pos ? { x: pos.x, y: pos.y, z: pos.z } : null;
-      });
+      this.raceManager.step(FIXED_PHYSICS_DT, currentInput, this.resolveMuzzleBound);
 
       for (let s = 0; s < pursuit.frameShots.length; s++) {
         const shot = pursuit.frameShots[s];
         vehicleEffects.emitBurst('spark', shot.originX, shot.originY, shot.originZ, 0, 0, 3, 0.55);
+        this.pendingShotsCount += 1;
+        const sdx = shot.originX - playerStateNow.x;
+        const sdz = shot.originZ - playerStateNow.z;
+        const sDist = Math.hypot(sdx, sdz);
+        if (sDist < this.pendingShotMinDist) {
+          this.pendingShotMinDist = sDist;
+        }
       }
       for (let h = 0; h < pursuit.frameBulletHits.length; h++) {
         const hit = pursuit.frameBulletHits[h];
         vehicleEffects.emitBurst('spark', hit.x, hit.y, hit.z, hit.normalX, hit.normalZ, 6, 0.85);
+        this.pendingHitsCount += 1;
       }
       for (let e = 0; e < pursuit.frameUnitExplosions.length; e++) {
         const exp = pursuit.frameUnitExplosions[e];
         vehicleEffects.emitExplosion(exp.x, exp.y, exp.z);
-        const expDx = exp.x - this.raceManager.player.physics.state.x;
-        const expDz = exp.z - this.raceManager.player.physics.state.z;
+        const expDx = exp.x - playerStateNow.x;
+        const expDz = exp.z - playerStateNow.z;
         if (expDx * expDx + expDz * expDz < 65 * 65) {
           explosionImpact = true;
         }
@@ -1836,17 +1945,12 @@ export class GameEngine {
       // Discard excess lag rather than triggering a spiral of death on slow frames
       this.accumulator = 0;
     }
-    if (explosionImpact && this.audioBus?.state === 'running') {
-      this.perfMonitor.begin('audioEvent');
-      this.collisionAudio?.triggerImpact(28, 0.9, 'obstacle', 'asphalt');
-      this.perfMonitor.end('audioEvent');
-    }
     const interpAlpha = Math.max(0, Math.min(1, this.accumulator / FIXED_PHYSICS_DT));
-    const measuredPhysMs = import.meta.env.DEV ? performance.now() - physStart : 0;
-    if (import.meta.env.DEV) {
-      this.lastPhysicsMs = measuredPhysMs;
-      this.lastPhysicsSubsteps = steps;
-    }
+    const measuredPhysMs = performance.now() - physStart;
+    this.lastPhysicsMs = measuredPhysMs;
+    this.lastPhysicsSubsteps = steps;
+    this.perfMonitor.recordSample('physics', measuredPhysMs);
+    this.perfMonitor.recordSample('ai', this.raceManager.lastAiMs);
 
     const playerRacer = this.raceManager.player;
     this.physics = playerRacer.physics;
@@ -2065,27 +2169,81 @@ export class GameEngine {
     skyDome.update(this.totalTimeSec, this.camera.position);
     vehicleEffects.update(dt, this.camInterpState, this.camera);
 
-    // Impact-only collision audio (zero per-frame driving audio telemetry allocation)
-    if (this.collisionAudio && this.audioBus?.state === 'running') {
-      this.perfMonitor.begin('audioEvent');
+    // Zero-allocation procedural audio update (engine, tires, wind, siren, pooled weapons, impacts)
+    const audioStart = performance.now();
+    if (this.audioBus?.state === 'running' && !this.audioMuted) {
       const ps = this.physics.state;
-      this.collisionAudio.updateFromCollisionState(
-        ps.collisionCount,
-        ps.activeCollision,
-        ps.lastImpactSpeed,
-        ps.impactSeverity,
-        ps.lastImpactSource,
-        playerRacer.surface.kind,
-        ps.speed
-      );
-      if (ps.explosionTriggered) {
-        ps.explosionTriggered = false;
-        this.collisionAudio.triggerImpact(34, 1.0, 'obstacle', playerRacer.surface.kind);
+      const dtSafe = Math.max(0.001, dt);
+      const closingSpeedMs =
+        nearestDist < Infinity && this.lastNearestPoliceDist < Infinity
+          ? (this.lastNearestPoliceDist - nearestDist) / dtSafe
+          : 0;
+      this.lastNearestPoliceDist = nearestDist;
+
+      let groundedCount = 0;
+      for (let w = 0; w < 4; w++) {
+        const ws = ps.wheels[w];
+        this.drivingTelemetry.wheelSlipRatios[w] = ws.slipRatio;
+        this.drivingTelemetry.wheelAngularVelocities[w] = ws.angularVelocity;
+        if (ws.grounded) groundedCount += 1;
       }
-      this.perfMonitor.end('audioEvent');
-    } else if (this.physics.state.explosionTriggered) {
-      this.physics.state.explosionTriggered = false;
+
+      const tel = this.drivingTelemetry;
+      tel.rpm = ps.rpm;
+      tel.maxRpm = ps.maxRpm;
+      tel.idleRpm = playerRacer.physics.config.idleRpm;
+      tel.throttle = ps.throttleActive;
+      tel.brake = ps.brakeActive;
+      tel.handbrake = ps.handbrakeActive;
+      tel.speedMs = ps.speed;
+      tel.longAccel = ps.longAccel;
+      tel.gear = ps.gear;
+      tel.reversing = ps.reversing;
+      tel.shiftPopTimer = playerRacer.physics.shiftPopTimer;
+      tel.isDrifting = ps.isDrifting;
+      tel.isOverturned = ps.isOverturned;
+      tel.localForwardSpeed = ps.localForwardSpeed;
+      tel.localLateralSpeed = ps.localLateralSpeed;
+      tel.latAccel = ps.latAccel;
+      tel.frontSteerAngle = ps.frontSteerAngle;
+      tel.bodySlipAngleDeg = ps.bodySlipAngleDeg;
+      tel.frontGrip = ps.frontGrip;
+      tel.rearGrip = ps.rearGrip;
+      tel.driftIntensity = ps.driftIntensity;
+      tel.wheelRadius = playerRacer.physics.config.wheelRadius;
+      tel.wheelsGroundedCount = groundedCount;
+      tel.surface = playerRacer.surface.kind;
+      tel.rollAngle = ps.rollAngle;
+      tel.activeCollision = ps.activeCollision;
+      tel.collisionCount = ps.collisionCount;
+      tel.impactSeverity = ps.impactSeverity;
+      tel.impactSpeed = ps.lastImpactSpeed;
+      tel.impactSource = ps.lastImpactSource;
+
+      this.engineAudio?.update(dt, tel);
+      this.tireAudio?.update(tel);
+      this.windAudio?.update(tel);
+      this.collisionAudio?.update(tel);
+      this.sirenAudio?.update(dt, pursuit.active, nearestDist, closingSpeedMs, pursuit.escalationLevel);
+
+      if (explosionImpact || ps.explosionTriggered) {
+        ps.explosionTriggered = false;
+        this.collisionAudio?.triggerImpact(34, 1.0, 'obstacle', playerRacer.surface.kind);
+      }
+      if (this.pendingShotsCount > 0) {
+        this.weaponAudio?.triggerGunshot(this.pendingShotMinDist);
+      }
+      if (this.pendingHitsCount > 0) {
+        this.weaponAudio?.triggerBulletHit();
+      }
+    } else {
+      this.lastNearestPoliceDist = nearestDist;
+      if (this.physics.state.explosionTriggered) {
+        this.physics.state.explosionTriggered = false;
+      }
     }
+    this.lastAudioMs = performance.now() - audioStart;
+    this.perfMonitor.recordSample('audioUpdate', this.lastAudioMs);
 
     // Smoothly drive peripheral radial motion blur from vehicle speed (0 <= 70 km/h)
     if (this.useMotionBlur && this.motionBlurPass) {
@@ -2096,14 +2254,16 @@ export class GameEngine {
     }
 
     // Use composer ONLY when selective bloom or peripheral motion blur is enabled
-    const renderStart = import.meta.env.DEV ? performance.now() : 0;
+    const renderStart = performance.now();
     if ((this.useBloom || this.useMotionBlur) && this.composer) {
       this.composer.render();
     } else {
       this.renderer.render(this.scene, this.camera);
     }
     this.firstFrameRenderedForMode = true;
-    const renderMs = import.meta.env.DEV ? performance.now() - renderStart : 0;
+    const renderMs = performance.now() - renderStart;
+    this.lastRenderMs = renderMs;
+    this.perfMonitor.recordSample('render', renderMs);
 
     this.hudTimer += dt;
     if (this.hudTimer >= HUD_PUBLISH_INTERVAL) {
@@ -2131,6 +2291,22 @@ export class GameEngine {
     const s = this.physics.state;
     const info = precomputedInfo ?? this.track.getProgressInfo(s.x, s.z);
     const wheelRpm = (i: number) => Math.round((s.wheels[i].angularVelocity * 60) / (Math.PI * 2));
+
+    this.hudMemoryTickCounter += 1;
+    if (this.hudMemoryTickCounter >= 30) {
+      this.hudMemoryTickCounter = 0;
+      this.perfMonitor.refreshJsMemory();
+    }
+    this.perfMonitor.recordGpuMemory({
+      geometries: this.renderer.info.memory.geometries,
+      textures: this.renderer.info.memory.textures,
+      programs: this.renderer.info.programs?.length ?? 0,
+      calls: this.renderer.info.render.calls,
+      triangles: this.renderer.info.render.triangles,
+    });
+    const perfSnap = this.perfMonitor.getSnapshot();
+    const onePercentLowFps =
+      perfSnap.p99FrameMs > 0.1 ? Math.round(1000 / perfSnap.p99FrameMs) : this.currentFps;
 
     this.callbacks.onHudUpdate({
       speedKmh: Math.abs(Math.round(s.speedKmh)),
@@ -2166,28 +2342,35 @@ export class GameEngine {
         ((this.audioInitialized && this.audioBus?.state === 'running') ||
           this.raceMusic.isPlaying()),
       audioMuted: this.audioMuted,
+      sfxVolume: this.sfxVolume,
       musicVolume: this.raceMusic.getMusicVolume(),
-      ...(import.meta.env.DEV
-        ? {
-            perf: {
-              frameMs: this.lastAvgFrameMs,
-              maxFrameMs: this.lastMaxFrameMs,
-              fps: this.currentFps,
-              onePercentLowFps: this.lastOnePercentLowFps,
-              physicsMs: Number(this.lastPhysicsMs.toFixed(2)),
-              physicsSubsteps: this.lastPhysicsSubsteps,
-              aiMs: Number(this.raceManager.lastAiMs.toFixed(2)),
-              drawCalls: this.renderer.info.render.calls,
-              triangles: this.renderer.info.render.triangles,
-              geometries: this.renderer.info.memory.geometries,
-              activeEntities:
-                this.raceManager.racers.length +
-                this.raceManager.traffic.units.length +
-                this.raceManager.pursuit.units.length,
-              gpuMs: this.lastGpuMs,
-            },
-          }
-        : {}),
+      perf: {
+        frameMs: perfSnap.avgFrameMs,
+        p50FrameMs: perfSnap.p50FrameMs,
+        p95FrameMs: perfSnap.p95FrameMs,
+        p99FrameMs: perfSnap.p99FrameMs,
+        maxFrameMs: perfSnap.worstFrameMs,
+        fps: this.currentFps,
+        onePercentLowFps,
+        framesOver16_67ms: perfSnap.framesOver16_67ms,
+        framesOver33_33ms: perfSnap.framesOver33_33ms,
+        longTasksOver50ms: perfSnap.longTasksOver50ms,
+        physicsMs: Number(this.lastPhysicsMs.toFixed(2)),
+        physicsSubsteps: this.lastPhysicsSubsteps,
+        aiMs: Number(this.raceManager.lastAiMs.toFixed(2)),
+        renderMs: Number(this.lastRenderMs.toFixed(2)),
+        audioMs: Number(this.lastAudioMs.toFixed(2)),
+        drawCalls: this.renderer.info.render.calls,
+        triangles: this.renderer.info.render.triangles,
+        geometries: this.renderer.info.memory.geometries,
+        textures: this.renderer.info.memory.textures,
+        activeEntities:
+          this.raceManager.racers.length +
+          this.raceManager.traffic.units.length +
+          this.raceManager.pursuit.units.length,
+        gpuMs: this.lastGpuMs,
+        jsHeapUsedMb: perfSnap.jsMemory ? perfSnap.jsMemory.usedHeapMb : null,
+      },
       activeControls: {
         left: this.input.isActionActive('left'),
         right: this.input.isActionActive('right'),
@@ -2248,8 +2431,18 @@ export class GameEngine {
     this.renderer.domElement.removeEventListener('webglcontextrestored', this.handleContextRestoredBound);
 
     this.raceMusic.dispose();
+    this.engineAudio?.dispose();
+    this.tireAudio?.dispose();
+    this.windAudio?.dispose();
+    this.sirenAudio?.dispose();
+    this.weaponAudio?.dispose();
     this.collisionAudio?.dispose();
     this.audioBus?.dispose();
+    this.engineAudio = null;
+    this.tireAudio = null;
+    this.windAudio = null;
+    this.sirenAudio = null;
+    this.weaponAudio = null;
     this.collisionAudio = null;
     this.audioBus = null;
     this.input.dispose();

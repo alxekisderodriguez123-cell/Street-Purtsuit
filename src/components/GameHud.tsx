@@ -367,25 +367,43 @@ export function GameHud({
           {hud.perf && (
             <div className="mt-2 space-y-0.5 border-t border-white/10 pt-1.5 hud-mono text-[10px] text-slate-300">
               <div className="flex justify-between">
-                <span className="text-slate-400">Frame / Máx</span>
+                <span className="text-slate-400">Avg / Máx</span>
                 <span>{hud.perf.frameMs}ms / {hud.perf.maxFrameMs}ms</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">1% Low FPS</span>
-                <span>{hud.perf.onePercentLowFps}</span>
+                <span className="text-slate-400">p50 / p95 / p99</span>
+                <span>{hud.perf.p50FrameMs} / {hud.perf.p95FrameMs} / {hud.perf.p99FrameMs}ms</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">Física / AI</span>
-                <span>{hud.perf.physicsMs}ms ({hud.perf.physicsSubsteps}x) · {hud.perf.aiMs}ms</span>
+                <span className="text-slate-400">1% Low · &gt;16.7 / &gt;33ms</span>
+                <span>
+                  {hud.perf.onePercentLowFps} · {hud.perf.framesOver16_67ms}/{hud.perf.framesOver33_33ms}
+                </span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">Draws / Tris</span>
-                <span>{hud.perf.drawCalls} · {Math.round(hud.perf.triangles / 1000)}k</span>
+                <span className="text-slate-400">Física / AI / Render</span>
+                <span>
+                  {hud.perf.physicsMs}({hud.perf.physicsSubsteps}x) · {hud.perf.aiMs} · {hud.perf.renderMs}ms
+                </span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">Geo / Entidades</span>
-                <span>{hud.perf.geometries} · {hud.perf.activeEntities}</span>
+                <span className="text-slate-400">Draws / Tris / Tex</span>
+                <span>
+                  {hud.perf.drawCalls} · {Math.round(hud.perf.triangles / 1000)}k · {hud.perf.textures}
+                </span>
               </div>
+              <div className="flex justify-between">
+                <span className="text-slate-400">Geo / Ent / Audio</span>
+                <span>
+                  {hud.perf.geometries} · {hud.perf.activeEntities} · {hud.perf.audioMs}ms
+                </span>
+              </div>
+              {hud.perf.jsHeapUsedMb !== null && (
+                <div className="flex justify-between">
+                  <span className="text-slate-400">JS Heap</span>
+                  <span>{hud.perf.jsHeapUsedMb} MB</span>
+                </div>
+              )}
               {hud.perf.gpuMs !== null && (
                 <div className="flex justify-between">
                   <span className="text-slate-400">GPU</span>

@@ -68,6 +68,7 @@ const INITIAL_HUD: HudSnapshot = {
   minimapBlips: [],
   audioEnabled: false,
   audioMuted: false,
+  sfxVolume: 0.78,
   musicVolume: 0.65,
   activeControls: {
     left: false,
@@ -117,6 +118,7 @@ export default function App() {
   const [showTelemetry, setShowTelemetry] = useState(false);
   const [contextLost, setContextLost] = useState(false);
   const [initError, setInitError] = useState<string | null>(null);
+  const hasPlayedIntroRef = useRef(false);
   const { phase: transitionPhase, isTransitioning, fadeDurationMs, runTransition } =
     useScreenTransition();
 
@@ -125,6 +127,7 @@ export default function App() {
   }, []);
 
   const handleIntroComplete = useCallback(() => {
+    hasPlayedIntroRef.current = true;
     setShowIntro(false);
   }, []);
 
@@ -171,6 +174,10 @@ export default function App() {
 
   const handleToggleAudio = useCallback(() => {
     engineRef.current?.toggleAudio();
+  }, []);
+
+  const handleChangeSfxVolume = useCallback((volume: number) => {
+    engineRef.current?.setSfxVolume(volume);
   }, []);
 
   const handleChangeMusicVolume = useCallback((volume: number) => {
@@ -281,6 +288,7 @@ export default function App() {
         difficulty={hud.difficulty}
         totalLengthMeters={hud.totalLengthMeters}
         audioMuted={hud.audioMuted}
+        sfxVolume={hud.sfxVolume}
         musicVolume={hud.musicVolume}
         headlightMode={hud.headlightMode}
         onChangeMode={handleChangeMode}
@@ -291,6 +299,7 @@ export default function App() {
         onCycleQuality={handleCycleQuality}
         onSelectQuality={handleSelectQuality}
         onToggleAudio={handleToggleAudio}
+        onChangeSfxVolume={handleChangeSfxVolume}
         onChangeMusicVolume={handleChangeMusicVolume}
         onToggleHeadlights={handleToggleHeadlights}
         onOrbitGarage={handleOrbitGarage}
@@ -322,7 +331,7 @@ export default function App() {
       )}
 
       <ScreenTransitionOverlay phase={transitionPhase} fadeDurationMs={fadeDurationMs} />
-      {showIntro && <StartupIntro onComplete={handleIntroComplete} />}
+      {showIntro && !hasPlayedIntroRef.current && <StartupIntro onComplete={handleIntroComplete} />}
 
       <LandscapeGuard />
     </div>

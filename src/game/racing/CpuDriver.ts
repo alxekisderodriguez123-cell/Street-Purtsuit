@@ -3,8 +3,14 @@ import {
   type AvoidanceDecision,
   type ObstacleSnapshot,
 } from '../ai/ObstacleAvoidance';
-import type { DriverPersonality, RaceDifficulty, VehicleInput, VehiclePhysicsState } from '../types';
-import type { TrackLayout } from '../world/TrackLayout';
+import type {
+  DriverPersonality,
+  RaceDifficulty,
+  TrackProgressInfo,
+  VehicleInput,
+  VehiclePhysicsState,
+} from '../types';
+import { createEmptyProgressInfo, type TrackLayout } from '../world/TrackLayout';
 import {
   DIFFICULTY_PROFILES,
   PERSONALITY_PRESETS,
@@ -65,6 +71,7 @@ export class CpuDriver {
 
   // Reusable output object (zero per-frame GC allocation)
   private readonly outInput: VehicleInput = { steer: 0, throttle: 0, brake: 0, handbrake: 0 };
+  private readonly progressScratch: TrackProgressInfo = createEmptyProgressInfo();
 
   constructor(
     id: string,
@@ -133,7 +140,7 @@ export class CpuDriver {
       myLatOffset = cachedLateralOffset;
       roadHalfWidth = cachedRoadHalfWidth;
     } else {
-      const progress = track.getProgressInfo(state.x, state.z, trackHint);
+      const progress = track.getProgressInfoInto(state.x, state.z, this.progressScratch, trackHint);
       myLatOffset = progress.lateralOffset;
       roadHalfWidth = progress.halfWidth;
     }

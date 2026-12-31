@@ -10,7 +10,12 @@ export function StartupIntro({ onComplete }: StartupIntroProps) {
   const [phase, setPhase] = useState<IntroPhase>('black_in');
   const [skipVisible, setSkipVisible] = useState(false);
   const completedRef = useRef(false);
+  const phaseRef = useRef<IntroPhase>('black_in');
+  const onCompleteRef = useRef(onComplete);
   const timersRef = useRef<number[]>([]);
+
+  onCompleteRef.current = onComplete;
+  phaseRef.current = phase;
 
   const clearAllTimers = useCallback(() => {
     for (let i = 0; i < timersRef.current.length; i++) {
@@ -23,38 +28,61 @@ export function StartupIntro({ onComplete }: StartupIntroProps) {
     if (completedRef.current) return;
     completedRef.current = true;
     clearAllTimers();
+    phaseRef.current = 'done';
     setPhase('done');
-    onComplete();
-  }, [clearAllTimers, onComplete]);
+    onCompleteRef.current();
+  }, [clearAllTimers]);
 
   const handleSkip = useCallback(() => {
-    if (completedRef.current || phase === 'curtain_out' || phase === 'done') return;
+    if (
+      completedRef.current ||
+      phaseRef.current === 'curtain_out' ||
+      phaseRef.current === 'done'
+    ) {
+      return;
+    }
     clearAllTimers();
     setSkipVisible(false);
+    phaseRef.current = 'curtain_out';
     setPhase('curtain_out');
     const t = window.setTimeout(finishNow, 220);
     timersRef.current.push(t);
-  }, [clearAllTimers, finishNow, phase]);
+  }, [clearAllTimers, finishNow]);
 
   useEffect(() => {
+    if (completedRef.current) return;
+
     const reducedMotion =
       typeof window !== 'undefined' &&
       typeof window.matchMedia === 'function' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
     if (reducedMotion) {
-      const t1 = window.setTimeout(() => setPhase('brand_in'), 40);
-      const t2 = window.setTimeout(() => setPhase('curtain_out'), 520);
+      const t1 = window.setTimeout(() => {
+        phaseRef.current = 'brand_in';
+        setPhase('brand_in');
+      }, 40);
+      const t2 = window.setTimeout(() => {
+        phaseRef.current = 'curtain_out';
+        setPhase('curtain_out');
+      }, 520);
       const t3 = window.setTimeout(finishNow, 720);
       timersRef.current.push(t1, t2, t3);
     } else {
-      const t1 = window.setTimeout(() => setPhase('brand_in'), 200);
+      const t1 = window.setTimeout(() => {
+        phaseRef.current = 'brand_in';
+        setPhase('brand_in');
+      }, 200);
       const t2 = window.setTimeout(() => setSkipVisible(true), 620);
       const t3 = window.setTimeout(() => {
         setSkipVisible(false);
+        phaseRef.current = 'brand_out';
         setPhase('brand_out');
       }, 2050);
-      const t4 = window.setTimeout(() => setPhase('curtain_out'), 2520);
+      const t4 = window.setTimeout(() => {
+        phaseRef.current = 'curtain_out';
+        setPhase('curtain_out');
+      }, 2520);
       const t5 = window.setTimeout(finishNow, 2960);
       timersRef.current.push(t1, t2, t3, t4, t5);
     }
@@ -90,7 +118,7 @@ export function StartupIntro({ onComplete }: StartupIntroProps) {
         paddingRight: 'max(20px, env(safe-area-inset-right))',
       }}
     >
-      {/* Subtle studio emblem + title */}
+      {/* Title emblem */}
       <div
         className="flex flex-col items-center text-center transition-[opacity,transform] duration-[520ms] ease-out"
         style={{
@@ -98,11 +126,7 @@ export function StartupIntro({ onComplete }: StartupIntroProps) {
           transform: brandVisible ? 'scale(1)' : 'scale(0.975)',
         }}
       >
-        <span className="hud-mono text-[10px] font-semibold tracking-[0.42em] text-slate-400 uppercase sm:text-[11px]">
-          A Game By Apex Interactive
-        </span>
-
-        <div className="mt-4 flex items-center gap-3">
+        <div className="flex items-center gap-3">
           <svg
             aria-hidden="true"
             viewBox="0 0 28 18"

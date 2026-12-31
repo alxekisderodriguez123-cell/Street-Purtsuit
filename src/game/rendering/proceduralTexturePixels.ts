@@ -41,10 +41,10 @@ function clampByte(v: number): number {
   return v < 0 ? 0 : v > 255 ? 255 : v | 0;
 }
 
-function flipBufferInPlace(buf: Uint8Array, w: number, h: number): void {
+function flipBufferInPlace(buf: Uint8Array, w: number, h: number, scratch?: Uint8Array): void {
   const rowBytes = w * 4;
   const halfH = h >> 1;
-  const temp = new Uint8Array(rowBytes);
+  const temp = scratch && scratch.byteLength >= rowBytes ? scratch.subarray(0, rowBytes) : new Uint8Array(rowBytes);
   for (let y = 0; y < halfH; y++) {
     const topOff = y * rowBytes;
     const botOff = (h - 1 - y) * rowBytes;
@@ -175,7 +175,7 @@ function drawLineSegment(
 }
 
 /**
- * Generates wet asphalt albedo (1024x1024), puddle roughness (512x512), and Sobel normal map (512x512).
+ * Generates dry matte asphalt albedo (1024x1024), dry aggregate roughness (512x512), and Sobel normal map (512x512).
  */
 export function generateRoadTextureBuffers(): RoadTextureBuffers {
   const rand = seededRand(8821);
@@ -189,20 +189,20 @@ export function generateRoadTextureBuffers(): RoadTextureBuffers {
   const rough = new Uint8Array(aw * ah * 4);
   const normal = new Uint8Array(aw * ah * 4);
 
-  // Base asphalt albedo & heightfield
+  // Base dry asphalt albedo & heightfield
   for (let i = 0; i < rw * rh; i++) {
     const idx = i * 4;
-    road[idx] = 24;
-    road[idx + 1] = 30;
-    road[idx + 2] = 40;
+    road[idx] = 28;
+    road[idx + 1] = 33;
+    road[idx + 2] = 42;
     road[idx + 3] = 255;
   }
   height.fill(128);
   for (let i = 0; i < aw * ah; i++) {
     const idx = i * 4;
-    rough[idx] = 158;
-    rough[idx + 1] = 158;
-    rough[idx + 2] = 158;
+    rough[idx] = 216;
+    rough[idx + 1] = 216;
+    rough[idx + 2] = 216;
     rough[idx + 3] = 255;
   }
 
@@ -255,80 +255,63 @@ export function generateRoadTextureBuffers(): RoadTextureBuffers {
     }
   }
 
-  // Micro roughness variation patches
+  // Subtle dry asphalt roughness grain variation (strictly matte: 198..236)
   for (let p = 0; p < 18; p++) {
     const mx = rand() * aw;
     const my = rand() * ah;
     const mr = 32 + rand() * 68;
-    const v = p % 2 === 0 ? 182 : 64;
-    const a = p % 2 === 0 ? 0.55 : 0.48;
+    const v = p % 2 === 0 ? 236 : 200;
+    const a = p % 2 === 0 ? 0.48 : 0.42;
     paintRadialEllipse(rough, aw, ah, mx, my, mr, mr, v, v, v, a, 0.35, a * 0.65);
   }
 
-  // Worn wet tire track lanes
+  // Subtle dry rubber tire wear lanes (no wet sheen or standing puddles)
   const laneCenters = [184, 398, 626, 840];
   for (let li = 0; li < laneCenters.length; li++) {
     const lx = laneCenters[li];
-    for (let x = Math.max(0, lx - 68); x < Math.min(rw, lx + 68); x++) {
-      const t = 1 - Math.abs(x - lx) / 68;
-      const a = t * 0.48;
+    const xStart = Math.max(0, lx - 64);
+    const xEnd = Math.min(rw, lx + 64);
+    for (let x = xStart; x < xEnd; x++) {
+      const a = (1 - Math.abs(x - lx) / 64) * 0.24;
+      const inv = 1 - a;
+      const addR = 17 * a;
+      const addG = 22 * a;
+      const addB = 30 * a;
       for (let y = 0; y < rh; y++) {
-        blendPixel(road, (y * rw + x) * 4, 7, 10, 16, a);
+        const idx = (y * rw + x) * 4;
+        road[idx] = clampByte(road[idx] * inv + addR);
+        road[idx + 1] = clampByte(road[idx + 1] * inv + addG);
+        road[idx + 2] = clampByte(road[idx + 2] * inv + addB);
       }
     }
     const rcx = lx * 0.5;
-    for (let x = Math.max(0, rcx - 32); x < Math.min(aw, rcx + 32); x++) {
-      const t = 1 - Math.abs(x - rcx) / 32;
-      const a = t * 0.78;
+    const rxStart = Math.max(0, rcx - 30);
+    const rxEnd = Math.min(aw, rcx + 30);
+    for (let x = rxStart; x < rxEnd; x++) {
+      const a = (1 - Math.abs(x - rcx) / 30) * 0.30;
+      const inv = 1 - a;
+      const addRough = 192 * a;
       for (let y = 0; y < ah; y++) {
-        blendPixel(rough, (y * aw + x) * 4, 42, 42, 42, a);
+        const idx = (y * aw + x) * 4;
+        const val = clampByte(rough[idx] * inv + addRough);
+        rough[idx] = val;
+        rough[idx + 1] = val;
+        rough[idx + 2] = val;
       }
     }
   }
 
-  // Standing rain puddles (glossy patches + darkened albedo + flattened puddle normals)
-  for (let i = 0; i < 24; i++) {
-    const px = 42 + rand() * 428;
-    const py = rand() * ah;
-    const rx = 18 + rand() * 46;
-    const ry = 36 + rand() * 88;
+  // Matte dry road shoulders
+  fillRectRgba(road, rw, rh, 0, 0, 74, rh, 36, 42, 52, 1);
+  fillRectRgba(road, rw, rh, rw - 74, 0, 74, rh, 36, 42, 52, 1);
+  fillRectRgba(rough, aw, ah, 0, 0, 37, ah, 224, 224, 224, 1);
+  fillRectRgba(rough, aw, ah, aw - 37, 0, 37, ah, 224, 224, 224, 1);
 
-    paintRadialEllipse(rough, aw, ah, px, py, rx, ry, 12, 12, 12, 0.96, 0.6, 0.72);
-    paintRadialEllipse(road, rw, rh, px * 2, py * 2, rx * 1.9, ry * 1.9, 5, 9, 15, 0.28, 0.75, 0.22);
-
-    const hrx = rx * 0.9;
-    const hry = ry * 0.9;
-    const sy = Math.max(0, Math.floor(py - hry));
-    const ey = Math.min(ah, Math.ceil(py + hry));
-    const sx = Math.max(0, Math.floor(px - hrx));
-    const ex = Math.min(aw, Math.ceil(px + hrx));
-    const invRx = 1 / Math.max(1e-4, hrx);
-    const invRy = 1 / Math.max(1e-4, hry);
-    for (let y = sy; y < ey; y++) {
-      const dy = (y - py) * invRy;
-      const dy2 = dy * dy;
-      if (dy2 >= 1) continue;
-      const row = y * aw;
-      for (let x = sx; x < ex; x++) {
-        const dx = (x - px) * invRx;
-        if (dx * dx + dy2 <= 1) {
-          height[row + x] = Math.round(height[row + x] * 0.1 + 128 * 0.9);
-        }
-      }
-    }
-  }
-
-  // Matte road shoulders
-  fillRectRgba(road, rw, rh, 0, 0, 74, rh, 32, 38, 49, 1);
-  fillRectRgba(road, rw, rh, rw - 74, 0, 74, rh, 32, 38, 49, 1);
-  fillRectRgba(rough, aw, ah, 0, 0, 37, ah, 189, 189, 189, 1);
-  fillRectRgba(rough, aw, ah, aw - 37, 0, 37, ah, 189, 189, 189, 1);
-
-  // Reflective edge lane markings
+  // Crisp satin traffic-paint edge lane markings
   fillRectRgba(road, rw, rh, 72, 0, 14, rh, 226, 232, 240, 1);
   fillRectRgba(road, rw, rh, rw - 86, 0, 14, rh, 226, 232, 240, 1);
-  fillRectRgba(rough, aw, ah, 36, 0, 7, ah, 92, 92, 92, 1);
-  fillRectRgba(rough, aw, ah, aw - 43, 0, 7, ah, 92, 92, 92, 1);
+  fillRectRgba(rough, aw, ah, 36, 0, 7, ah, 172, 172, 172, 1);
+  fillRectRgba(rough, aw, ah, aw - 43, 0, 7, ah, 172, 172, 172, 1);
 
   // Amber double center lines
   fillRectRgba(road, rw, rh, 496, 40, 10, 410, 196, 150, 34, 1);
@@ -370,9 +353,10 @@ export function generateRoadTextureBuffers(): RoadTextureBuffers {
     }
   }
 
-  flipBufferInPlace(road, rw, rh);
-  flipBufferInPlace(rough, aw, ah);
-  flipBufferInPlace(normal, aw, ah);
+  const flipScratch = new Uint8Array(rw * 4);
+  flipBufferInPlace(road, rw, rh, flipScratch);
+  flipBufferInPlace(rough, aw, ah, flipScratch);
+  flipBufferInPlace(normal, aw, ah, flipScratch);
 
   return {
     roadWidth: rw,
@@ -394,6 +378,7 @@ export function generateRoadsideTextureBuffers(): RoadsideTextureBuffers {
   // 1. Barrier (512x128)
   const bw = 512;
   const bh = 128;
+  const flipScratch = new Uint8Array(bw * 4);
   const barrier = new Uint8Array(bw * bh * 4);
   for (let y = 0; y < bh; y++) {
     const t = y / (bh - 1);
@@ -434,7 +419,7 @@ export function generateRoadsideTextureBuffers(): RoadsideTextureBuffers {
   }
   [54, 182, 310, 438].forEach((sx) => fillRectRgba(barrier, bw, bh, sx, 16, 18, 7, 148, 163, 184, 1));
   [118, 374].forEach((sx) => fillRectRgba(barrier, bw, bh, sx, 16, 14, 7, 202, 138, 4, 1));
-  flipBufferInPlace(barrier, bw, bh);
+  flipBufferInPlace(barrier, bw, bh, flipScratch);
 
   // 2. Sidewalk (256x256)
   const sw = 256;
@@ -457,7 +442,7 @@ export function generateRoadsideTextureBuffers(): RoadsideTextureBuffers {
   }
   fillRectRgba(sidewalk, sw, sh, sw - 2, 0, 2, sh, 14, 18, 28, 0.72);
   fillRectRgba(sidewalk, sw, sh, 0, sh - 2, sw, 2, 14, 18, 28, 0.72);
-  flipBufferInPlace(sidewalk, sw, sh);
+  flipBufferInPlace(sidewalk, sw, sh, flipScratch);
 
   // 3. Grass (256x256)
   const gw = 256;
@@ -491,7 +476,7 @@ export function generateRoadsideTextureBuffers(): RoadsideTextureBuffers {
       }
     }
   }
-  flipBufferInPlace(grass, gw, gh);
+  flipBufferInPlace(grass, gw, gh, flipScratch);
 
   return {
     barrierWidth: bw,

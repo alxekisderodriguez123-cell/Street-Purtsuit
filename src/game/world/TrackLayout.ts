@@ -279,7 +279,22 @@ export class TrackLayout {
     return pts[clamp(lo, 0, pts.length - 1)];
   }
 
-  public getProgressInfo(x: number, z: number, hint?: { idx: number }): TrackProgressInfo {
+  public getProgressInfo(
+    x: number,
+    z: number,
+    hint?: { idx: number },
+    out?: TrackProgressInfo
+  ): TrackProgressInfo {
+    const target = out ?? createEmptyProgressInfo();
+    return this.getProgressInfoInto(x, z, target, hint);
+  }
+
+  public getProgressInfoInto(
+    x: number,
+    z: number,
+    out: TrackProgressInfo,
+    hint?: { idx: number }
+  ): TrackProgressInfo {
     const pts = this.points;
     const idx = this.findClosestIndex(x, z, false, hint);
     const p = pts[idx];
@@ -302,24 +317,23 @@ export class TrackLayout {
     const onShoulder = Math.abs(lateralOffset) > p.halfWidth - 0.5;
     const isApron = distanceFromStart < 70 && Math.abs(lateralOffset) <= p.halfWidth;
     const surface: SurfaceProperties = onShoulder
-      ? { gripMultiplier: 0.78, rollingResistanceMultiplier: 2.1, kind: 'shoulder' }
+      ? SURFACE_SHOULDER
       : isApron
-      ? { gripMultiplier: 1.0, rollingResistanceMultiplier: 1.0, kind: 'apron' }
-      : { gripMultiplier: 0.96, rollingResistanceMultiplier: 1.0, kind: 'asphalt' };
+      ? SURFACE_APRON
+      : SURFACE_ASPHALT;
 
-    return {
-      lateralOffset,
-      distanceAlong: clamp(distanceFromStart, 0, this.totalLength),
-      progress,
-      halfWidth: p.halfWidth,
-      roadY,
-      roadSlope,
-      district: p.district,
-      inTunnel: p.inTunnel,
-      tangentYaw: Math.atan2(-p.tx, -p.tz),
-      surface,
-      finished: distanceFromStart >= this.finishDistance,
-    };
+    out.lateralOffset = lateralOffset;
+    out.distanceAlong = clamp(distanceFromStart, 0, this.totalLength);
+    out.progress = progress;
+    out.halfWidth = p.halfWidth;
+    out.roadY = roadY;
+    out.roadSlope = roadSlope;
+    out.district = p.district;
+    out.inTunnel = p.inTunnel;
+    out.tangentYaw = Math.atan2(-p.tx, -p.tz);
+    out.surface = surface;
+    out.finished = distanceFromStart >= this.finishDistance;
+    return out;
   }
 
   public resetSearchHint(): void {
@@ -332,8 +346,24 @@ export class TrackLayout {
     yaw: number,
     halfWidth: number,
     halfLength: number,
-    hint?: { idx: number }
+    hint?: { idx: number },
+    out?: CollisionInfo
   ): CollisionInfo | null {
+    const target = out ?? createEmptyCollisionInfo();
+    return this.resolveCollisionInto(x, z, yaw, halfWidth, halfLength, target, hint)
+      ? target
+      : null;
+  }
+
+  public resolveCollisionInto(
+    x: number,
+    z: number,
+    yaw: number,
+    halfWidth: number,
+    halfLength: number,
+    out: CollisionInfo,
+    hint?: { idx: number }
+  ): boolean {
     const pts = this.points;
     const idx = this.findClosestIndex(x, z, false, hint);
     const p = pts[idx];
@@ -343,78 +373,67 @@ export class TrackLayout {
     const rightX = Math.cos(yaw);
     const rightZ = -Math.sin(yaw);
 
-    const supportAlong = (nx: number, nz: number): number => {
-      return (
-        Math.abs(nx * rightX + nz * rightZ) * halfWidth +
-        Math.abs(nx * fwdX + nz * fwdZ) * halfLength
-      );
-    };
-
-    let deepest: CollisionInfo | null = null;
+    out.hit = false;
+    out.normalX = 0;
+    out.normalZ = 0;
+    out.penetration = 0;
+    out.restitution = 0;
+    out.friction = 0;
+    out.source = 'none';
 
     const barrierHalf = this.getBarrierHalfWidth(p) - this.wallMargin;
     const dx = x - p.x;
     const dz = z - p.z;
     const lateral = dx * p.nx + dz * p.nz;
-    const extLat = supportAlong(p.nx, p.nz);
+    const extLat = supportAlongAxes(p.nx, p.nz, rightX, rightZ, fwdX, fwdZ, halfWidth, halfLength);
 
     if (lateral + extLat > barrierHalf) {
-      const pen = lateral + extLat - barrierHalf;
-      deepest = {
-        hit: true,
-        normalX: -p.nx,
-        normalZ: -p.nz,
-        penetration: pen,
-        restitution: 0.24,
-        friction: 0.16,
-        source: 'barrier',
-      };
+      out.hit = true;
+      out.normalX = -p.nx;
+      out.normalZ = -p.nz;
+      out.penetration = lateral + extLat - barrierHalf;
+      out.restitution = 0.24;
+      out.friction = 0.16;
+      out.source = 'barrier';
     } else if (lateral - extLat < -barrierHalf) {
-      const pen = -(lateral - extLat + barrierHalf);
-      deepest = {
-        hit: true,
-        normalX: p.nx,
-        normalZ: p.nz,
-        penetration: pen,
-        restitution: 0.24,
-        friction: 0.16,
-        source: 'barrier',
-      };
+      out.hit = true;
+      out.normalX = p.nx;
+      out.normalZ = p.nz;
+      out.penetration = -(lateral - extLat + barrierHalf);
+      out.restitution = 0.24;
+      out.friction = 0.16;
+      out.source = 'barrier';
     }
 
     const first = pts[0];
     const dStart = (x - first.x) * first.tx + (z - first.z) * first.tz;
-    const extStart = supportAlong(first.tx, first.tz);
+    const extStart = supportAlongAxes(first.tx, first.tz, rightX, rightZ, fwdX, fwdZ, halfWidth, halfLength);
     if (dStart - extStart < 1.0) {
       const pen = 1.0 - (dStart - extStart);
-      if (!deepest || pen > deepest.penetration) {
-        deepest = {
-          hit: true,
-          normalX: first.tx,
-          normalZ: first.tz,
-          penetration: pen,
-          restitution: 0.25,
-          friction: 0.22,
-          source: 'barrier',
-        };
+      if (!out.hit || pen > out.penetration) {
+        out.hit = true;
+        out.normalX = first.tx;
+        out.normalZ = first.tz;
+        out.penetration = pen;
+        out.restitution = 0.25;
+        out.friction = 0.22;
+        out.source = 'barrier';
       }
     }
 
     const last = pts[pts.length - 1];
     const dEnd = (x - last.x) * last.tx + (z - last.z) * last.tz;
-    const extEnd = supportAlong(last.tx, last.tz);
+    const extEnd = supportAlongAxes(last.tx, last.tz, rightX, rightZ, fwdX, fwdZ, halfWidth, halfLength);
     if (dEnd + extEnd > -1.0) {
       const pen = dEnd + extEnd + 1.0;
-      if (!deepest || pen > deepest.penetration) {
-        deepest = {
-          hit: true,
-          normalX: -last.tx,
-          normalZ: -last.tz,
-          penetration: pen,
-          restitution: 0.25,
-          friction: 0.22,
-          source: 'barrier',
-        };
+      if (!out.hit || pen > out.penetration) {
+        out.hit = true;
+        out.normalX = -last.tx;
+        out.normalZ = -last.tz;
+        out.penetration = pen;
+        out.restitution = 0.25;
+        out.friction = 0.22;
+        out.source = 'barrier';
       }
     }
 
@@ -464,20 +483,81 @@ export class TrackLayout {
         const nwx = nlx * wc - nlz * ws;
         const nwz = nlx * ws + nlz * wc;
 
-        if (!deepest || pen > deepest.penetration) {
-          deepest = {
-            hit: true,
-            normalX: nwx,
-            normalZ: nwz,
-            penetration: pen,
-            restitution: 0.30,
-            friction: 0.20,
-            source: 'obstacle',
-          };
+        if (!out.hit || pen > out.penetration) {
+          out.hit = true;
+          out.normalX = nwx;
+          out.normalZ = nwz;
+          out.penetration = pen;
+          out.restitution = 0.30;
+          out.friction = 0.20;
+          out.source = 'obstacle';
         }
       }
     }
 
-    return deepest;
+    return out.hit;
   }
 }
+
+export const SURFACE_ASPHALT: SurfaceProperties = Object.freeze({
+  gripMultiplier: 0.96,
+  rollingResistanceMultiplier: 1.0,
+  kind: 'asphalt',
+});
+
+export const SURFACE_SHOULDER: SurfaceProperties = Object.freeze({
+  gripMultiplier: 0.78,
+  rollingResistanceMultiplier: 2.1,
+  kind: 'shoulder',
+});
+
+export const SURFACE_APRON: SurfaceProperties = Object.freeze({
+  gripMultiplier: 1.0,
+  rollingResistanceMultiplier: 1.0,
+  kind: 'apron',
+});
+
+function supportAlongAxes(
+  nx: number,
+  nz: number,
+  rightX: number,
+  rightZ: number,
+  fwdX: number,
+  fwdZ: number,
+  halfWidth: number,
+  halfLength: number
+): number {
+  return (
+    Math.abs(nx * rightX + nz * rightZ) * halfWidth +
+    Math.abs(nx * fwdX + nz * fwdZ) * halfLength
+  );
+}
+
+export function createEmptyProgressInfo(): TrackProgressInfo {
+  return {
+    lateralOffset: 0,
+    distanceAlong: 0,
+    progress: 0,
+    halfWidth: 11.5,
+    roadY: 0,
+    roadSlope: 0,
+    district: 'downtown',
+    inTunnel: false,
+    tangentYaw: 0,
+    surface: SURFACE_APRON,
+    finished: false,
+  };
+}
+
+export function createEmptyCollisionInfo(): CollisionInfo {
+  return {
+    hit: false,
+    normalX: 0,
+    normalZ: 0,
+    penetration: 0,
+    restitution: 0,
+    friction: 0,
+    source: 'none',
+  };
+}
+

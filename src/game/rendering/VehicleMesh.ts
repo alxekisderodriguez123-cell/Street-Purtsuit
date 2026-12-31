@@ -1710,18 +1710,19 @@ export class VehicleMesh {
     this.root.add(this.beamMesh);
     this.disposables.push(beamGeo, this.beamMat, beamTex);
 
-    // Twin narrow elongated directional taillight reflections on wet asphalt (NO circular red blob!)
+    // Twin narrow elongated directional taillight bounce on dry asphalt
     const tailStreakGeo = new THREE.PlaneGeometry(1.15, 3.8);
     tailStreakGeo.rotateX(-Math.PI * 0.5);
     const tgTex = createTailStreakTexture();
     this.tailBounceMat = new THREE.MeshBasicMaterial({
       map: tgTex,
       transparent: true,
-      opacity: 0.16,
+      opacity: 0.09,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
       polygonOffset: true,
       polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
     });
     this.tailGlowLeft = new THREE.Mesh(tailStreakGeo, this.tailBounceMat);
     this.tailGlowLeft.position.set(-0.66, 0.046, 4.15);
@@ -1990,7 +1991,7 @@ export class VehicleMesh {
       state.reversing && state.brakeActive > 0.05 && !state.isDestroyed ? 4.5 : 0.0;
 
     const tailStreakOpacity =
-      (braking ? 0.48 : handbraking ? 0.38 : 0.16) * uprightFactor * this.envTailGlowScale * tailDmgScale;
+      (braking ? 0.26 : handbraking ? 0.20 : 0.08) * uprightFactor * this.envTailGlowScale * tailDmgScale;
     this.tailBounceMat.opacity = tailStreakOpacity;
     const showTailStreaks = tailStreakOpacity > 0.01 && Math.cos(state.rollAngle) > 0.65;
     this.tailGlowLeft.visible = showTailStreaks;

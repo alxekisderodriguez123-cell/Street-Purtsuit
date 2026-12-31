@@ -112,6 +112,19 @@ export class VehiclePhysics {
   // Brief shift-pop timer for realistic exhaust backfire effect on upshift
   public shiftPopTimer = 0;
 
+  // Reusable scratch storage (zero per-substep heap allocations at 120 Hz)
+  private readonly wheelLoadsScratch = new Float64Array(4);
+  private readonly wheelStaticLoadsScratch = new Float64Array(4);
+  private readonly collisionOutScratch: CollisionInfo = {
+    hit: false,
+    normalX: 0,
+    normalZ: 0,
+    penetration: 0,
+    restitution: 0,
+    friction: 0,
+    source: 'none',
+  };
+
   constructor(config: VehicleConfig = DEFAULT_VEHICLE_CONFIG) {
     this.config = config;
     this.state = this.createState(0, 0, 0);
@@ -410,7 +423,8 @@ export class VehiclePhysics {
       z: number,
       yaw: number,
       halfWidth: number,
-      halfLength: number
+      halfLength: number,
+      out?: CollisionInfo
     ) => CollisionInfo | null
   ): void {
     const s = this.state;
@@ -784,7 +798,8 @@ export class VehiclePhysics {
         s.z,
         s.yaw,
         cfg.colliderHalfWidth,
-        cfg.colliderHalfLength
+        cfg.colliderHalfLength,
+        this.collisionOutScratch
       );
       if (hit && hit.hit) {
         s.x += hit.normalX * hit.penetration;
@@ -1061,14 +1076,19 @@ export class VehiclePhysics {
       1
     );
 
-    // 9. Update 4 wheels
-    const loads = [flLoad, frLoad, rlLoad, rrLoad];
-    const staticLoads = [
-      totalWeight * cfg.frontWeightBias * 0.5,
-      totalWeight * cfg.frontWeightBias * 0.5,
-      totalWeight * (1 - cfg.frontWeightBias) * 0.5,
-      totalWeight * (1 - cfg.frontWeightBias) * 0.5,
-    ];
+    // 9. Update 4 wheels (zero-allocation typed scratch arrays)
+    const loads = this.wheelLoadsScratch;
+    loads[0] = flLoad;
+    loads[1] = frLoad;
+    loads[2] = rlLoad;
+    loads[3] = rrLoad;
+    const frontStaticLoad = totalWeight * cfg.frontWeightBias * 0.5;
+    const rearStaticLoad = totalWeight * (1 - cfg.frontWeightBias) * 0.5;
+    const staticLoads = this.wheelStaticLoadsScratch;
+    staticLoads[0] = frontStaticLoad;
+    staticLoads[1] = frontStaticLoad;
+    staticLoads[2] = rearStaticLoad;
+    staticLoads[3] = rearStaticLoad;
 
     for (let i = 0; i < 4; i++) {
       const w = s.wheels[i];

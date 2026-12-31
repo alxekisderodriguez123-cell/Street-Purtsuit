@@ -4,15 +4,17 @@ import { VehiclePhysics } from '../physics/VehiclePhysics';
 import { PursuitManager } from '../pursuit/PursuitManager';
 import { TrafficManager } from '../traffic/TrafficManager';
 import type {
+  CollisionInfo,
   MiniMapBlip,
   RaceHudState,
   RacePhase,
   RaceStandingEntry,
   SurfaceProperties,
+  TrackProgressInfo,
   VehicleInput,
 } from '../types';
 import { getVehicleSpec, PLAYER_EXOTIC_SPEC, type VehicleSpec } from '../vehicles/VehicleCatalog';
-import type { TrackLayout } from '../world/TrackLayout';
+import { createEmptyProgressInfo, type TrackLayout } from '../world/TrackLayout';
 import { CpuDriver } from './CpuDriver';
 import { buildDefaultRaceConfig, type RaceConfig } from './RaceConfig';
 
@@ -24,6 +26,15 @@ export interface RacerEntity {
   readonly physics: VehiclePhysics;
   readonly cpu: CpuDriver | null;
   readonly trackHint: { idx: number };
+  readonly progressScratch: TrackProgressInfo;
+  readonly resolveCollisionFn: (
+    x: number,
+    z: number,
+    yaw: number,
+    hw: number,
+    hl: number,
+    out?: CollisionInfo
+  ) => CollisionInfo | null;
   distanceAlong: number;
   progress: number;
   lateralOffset: number;
@@ -207,7 +218,13 @@ export class RaceManager {
     playerPhysics.reset(playerPose.x, playerPose.z, playerPose.yaw);
     playerPhysics.state.y = playerPose.y;
     const playerHint = { idx: 0 };
-    const pInfo = this.track.getProgressInfo(playerPose.x, playerPose.z, playerHint);
+    const playerProgress = createEmptyProgressInfo();
+    const pInfo = this.track.getProgressInfoInto(
+      playerPose.x,
+      playerPose.z,
+      playerProgress,
+      playerHint
+    );
 
     this.racers.push({
       id: 'player',
@@ -217,6 +234,9 @@ export class RaceManager {
       physics: playerPhysics,
       cpu: null,
       trackHint: playerHint,
+      progressScratch: playerProgress,
+      resolveCollisionFn: (x, z, yaw, hw, hl, out) =>
+        this.track.resolveCollision(x, z, yaw, hw, hl, playerHint, out),
       distanceAlong: pInfo.distanceAlong,
       progress: pInfo.progress,
       lateralOffset: pInfo.lateralOffset,
@@ -237,7 +257,8 @@ export class RaceManager {
       phys.reset(pose.x, pose.z, pose.yaw);
       phys.state.y = pose.y;
       const hint = { idx: 0 };
-      const info = this.track.getProgressInfo(pose.x, pose.z, hint);
+      const progressScratch = createEmptyProgressInfo();
+      const info = this.track.getProgressInfoInto(pose.x, pose.z, progressScratch, hint);
       const cpu = new CpuDriver(op.id, op.personality, config.difficulty, op.preferredLaneFrac);
 
       this.racers.push({
@@ -248,6 +269,9 @@ export class RaceManager {
         physics: phys,
         cpu,
         trackHint: hint,
+        progressScratch,
+        resolveCollisionFn: (x, z, yaw, hw, hl, out) =>
+          this.track.resolveCollision(x, z, yaw, hw, hl, hint, out),
         distanceAlong: info.distanceAlong,
         progress: info.progress,
         lateralOffset: info.lateralOffset,
@@ -454,9 +478,7 @@ export class RaceManager {
       this.occupiedPositions.length = occWrite;
     }
 
-    const aiStart = typeof performance !== 'undefined' && (import.meta as { env?: { DEV?: boolean } }).env?.DEV
-      ? performance.now()
-      : 0;
+    const aiStart = typeof performance !== 'undefined' ? performance.now() : 0;
     let standingsDirty = false;
 
     // 2. Step all 4 race competitors (Player + 3 CPU opponents)
@@ -471,7 +493,7 @@ export class RaceManager {
           if (timer >= CPU_RECOVERY_DELAY_SEC) {
             this.cpuOverturnTimers.delete(r.id);
             const safePt = this.track.getPointAtDistance(r.distanceAlong);
-            const safeInfo = this.track.getProgressInfo(safePt.x, safePt.z, r.trackHint);
+            const safeInfo = this.track.getProgressInfoInto(safePt.x, safePt.z, r.progressScratch, r.trackHint);
             r.physics.recoverFromRollover(safePt.x, safePt.z, safeInfo.tangentYaw);
             r.physics.state.damage = Math.min(60, r.physics.state.damage * 0.45);
             r.physics.state.isDestroyed = false;
@@ -539,10 +561,15 @@ export class RaceManager {
         safeDt,
         input,
         r.surface,
-        (x, z, yaw, hw, hl) => this.track.resolveCollision(x, z, yaw, hw, hl, r.trackHint)
+        r.resolveCollisionFn
       );
 
-      const postInfo = this.track.getProgressInfo(r.physics.state.x, r.physics.state.z, r.trackHint);
+      const postInfo = this.track.getProgressInfoInto(
+        r.physics.state.x,
+        r.physics.state.z,
+        r.progressScratch,
+        r.trackHint
+      );
       r.distanceAlong = postInfo.distanceAlong;
       r.progress = postInfo.progress;
       r.lateralOffset = postInfo.lateralOffset;
