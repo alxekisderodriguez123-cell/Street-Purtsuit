@@ -146,9 +146,11 @@ export class WorldMesh {
   private readonly textures: ProceduralTextureSet;
   private pendingSkylineRatio = 1.0;
   private pendingVegetationRatio = 1.0;
+  private coreCompleted = false;
   private nextBuildStage = 0;
-  public readonly totalBuildStages = 4;
+  public readonly totalBuildStages = 6;
   private lastEnvPreset: { preset: EnvironmentPreset; wetStrength: number; fogDensity?: number } | null = null;
+  private readonly barrierMat: THREE.MeshStandardMaterial;
 
   constructor(
     track: TrackLayout,
@@ -158,7 +160,7 @@ export class WorldMesh {
   ) {
     this.track = track;
     this.textures = textures;
-    // 1. Split mainland ground planes leaving an OPEN Harbor Waterfront Bay under the overpass (z: -2410 .. -3420)
+    // Core Part A: mainland ground planes, seawalls, WaterfrontWater, wet asphalt road & lamp pool materials
     const groundMat = new THREE.MeshStandardMaterial({
       map: textures.groundMap,
       roughness: 0.94,
@@ -167,18 +169,17 @@ export class WorldMesh {
     const southGroundGeo = new THREE.PlaneGeometry(9000, 4010);
     southGroundGeo.rotateX(-Math.PI * 0.5);
     const southGround = new THREE.Mesh(southGroundGeo, groundMat);
-    southGround.position.set(0, -0.02, -405); // covers z = +1600 .. -2410
+    southGround.position.set(0, -0.02, -405);
     southGround.receiveShadow = true;
 
     const northGroundGeo = new THREE.PlaneGeometry(9000, 3980);
     northGroundGeo.rotateX(-Math.PI * 0.5);
     const northGround = new THREE.Mesh(northGroundGeo, groundMat);
-    northGround.position.set(0, -0.02, -5410); // covers z = -3420 .. -7400
+    northGround.position.set(0, -0.02, -5410);
     northGround.receiveShadow = true;
     this.group.add(southGround, northGround);
     this.disposables.push(southGroundGeo, northGroundGeo, groundMat);
 
-    // Concrete harbor seawall bulkheads framing both shorelines cleanly with zero gap to water
     const seawallGeo = new THREE.BoxGeometry(3600, 3.2, 6.0);
     const seawallMat = new THREE.MeshStandardMaterial({
       map: textures.barrierMap,
@@ -193,11 +194,9 @@ export class WorldMesh {
     this.group.add(southWall, northWall);
     this.disposables.push(seawallGeo, seawallMat);
 
-    // Dynamic animated ocean/waterfront surface with fragmented moonlight & bridge light reflections
     this.waterfrontWater = new WaterfrontWater(moonDirection, 0x0a1324, 0.0021);
     this.group.add(this.waterfrontWater.mesh);
 
-    // 2. Wet reflective asphalt ribbon (follows elevation smoothly over Skyway & Tunnel!)
     const roadGeo = this.buildRoadRibbon(track);
     this.roadMat = new THREE.MeshStandardMaterial({
       map: textures.roadMap,
@@ -216,66 +215,14 @@ export class WorldMesh {
     this.group.add(road);
     this.disposables.push(roadGeo, this.roadMat);
 
-    // 5. Raised concrete sidewalks (following road elevation)
-    const sidewalkMat = new THREE.MeshStandardMaterial({
-      map: textures.sidewalkMap,
-      roughness: 0.84,
-      metalness: 0.08,
-    });
-    const leftSidewalkGeo = this.buildSidewalkRibbon(track, -1);
-    const rightSidewalkGeo = this.buildSidewalkRibbon(track, 1);
-    const leftSidewalk = new THREE.Mesh(leftSidewalkGeo, sidewalkMat);
-    const rightSidewalk = new THREE.Mesh(rightSidewalkGeo, sidewalkMat);
-    leftSidewalk.receiveShadow = true;
-    rightSidewalk.receiveShadow = true;
-    this.group.add(leftSidewalk, rightSidewalk);
-    this.disposables.push(leftSidewalkGeo, rightSidewalkGeo, sidewalkMat);
-
-    // 6. Concrete Jersey barriers + metallic top safety rail
-    const barrierMat = new THREE.MeshStandardMaterial({
+    this.barrierMat = new THREE.MeshStandardMaterial({
       map: textures.barrierMap,
       roughness: 0.72,
       metalness: 0.16,
       envMapIntensity: 0.55,
     });
-    const leftBarrierGeo = this.buildBarrierRibbon(track, -1);
-    const rightBarrierGeo = this.buildBarrierRibbon(track, 1);
-    const leftBarrier = new THREE.Mesh(leftBarrierGeo, barrierMat);
-    const rightBarrier = new THREE.Mesh(rightBarrierGeo, barrierMat);
-    leftBarrier.receiveShadow = true;
-    rightBarrier.receiveShadow = true;
-    this.group.add(leftBarrier, rightBarrier);
-    this.disposables.push(leftBarrierGeo, rightBarrierGeo, barrierMat);
+    this.disposables.push(this.barrierMat);
 
-    const railMat = new THREE.MeshStandardMaterial({
-      color: 0x5b6778,
-      roughness: 0.34,
-      metalness: 0.82,
-      envMapIntensity: 0.85,
-    });
-    const leftRailGeo = this.buildRailRibbon(track, -1);
-    const rightRailGeo = this.buildRailRibbon(track, 1);
-    this.group.add(new THREE.Mesh(leftRailGeo, railMat), new THREE.Mesh(rightRailGeo, railMat));
-    this.disposables.push(leftRailGeo, rightRailGeo, railMat);
-
-    // Track end walls
-    const endGeo = new THREE.BoxGeometry(34, 1.35, 1.2);
-    const first = track.points[0];
-    const startWall = new THREE.Mesh(endGeo, barrierMat);
-    startWall.position.set(first.x, first.y + 0.675, first.z);
-    startWall.rotation.y = Math.atan2(-first.tx, -first.tz);
-    const last = track.points[track.points.length - 1];
-    const endWall = new THREE.Mesh(endGeo, barrierMat);
-    endWall.position.set(last.x, last.y + 0.675, last.z);
-    endWall.rotation.y = Math.atan2(-last.tx, -last.tz);
-    this.group.add(startWall, endWall);
-    this.disposables.push(endGeo);
-
-    // 7. Start (Point A) & Finish (Point B) Gantries
-    this.buildGantry(track.startPose, 28.5, textures.startBannerMap, 0x38bdf8);
-    this.buildGantry(track.finishPose, 28.5, textures.finishBannerMap, 0xf59e0b);
-
-    // 8. Balanced streetlamp ground light pools (warm sodium & neutral cool-white for crisp road readability)
     this.lampPoolCoolMat = new THREE.MeshBasicMaterial({
       map: textures.lampPoolMap,
       color: 0xe8f1fc,
@@ -300,53 +247,117 @@ export class WorldMesh {
     });
     this.disposables.push(this.lampPoolCoolMat, this.lampPoolWarmMat);
 
-    // 8b. Rigid hazard blocks along route (needed immediately for track readability/collisions)
-    this.buildObstacles(track, textures);
-
     if (!staged) {
+      this.finishCoreStage();
       while (this.nextBuildStage < this.totalBuildStages) {
         this.advanceBuildStage();
       }
     }
   }
 
+  public isCoreComplete(): boolean {
+    return this.coreCompleted;
+  }
+
+  /**
+   * Core Part B: sidewalks, Jersey barriers, safety rails, end walls, gantries & hazard blocks.
+   */
+  public finishCoreStage(): void {
+    if (this.coreCompleted) return;
+    this.coreCompleted = true;
+    const track = this.track;
+    const textures = this.textures;
+
+    const sidewalkMat = new THREE.MeshStandardMaterial({
+      map: textures.sidewalkMap,
+      roughness: 0.84,
+      metalness: 0.08,
+    });
+    const leftSidewalkGeo = this.buildSidewalkRibbon(track, -1);
+    const rightSidewalkGeo = this.buildSidewalkRibbon(track, 1);
+    const leftSidewalk = new THREE.Mesh(leftSidewalkGeo, sidewalkMat);
+    const rightSidewalk = new THREE.Mesh(rightSidewalkGeo, sidewalkMat);
+    leftSidewalk.receiveShadow = true;
+    rightSidewalk.receiveShadow = true;
+    this.group.add(leftSidewalk, rightSidewalk);
+    this.disposables.push(leftSidewalkGeo, rightSidewalkGeo, sidewalkMat);
+
+    const leftBarrierGeo = this.buildBarrierRibbon(track, -1);
+    const rightBarrierGeo = this.buildBarrierRibbon(track, 1);
+    const leftBarrier = new THREE.Mesh(leftBarrierGeo, this.barrierMat);
+    const rightBarrier = new THREE.Mesh(rightBarrierGeo, this.barrierMat);
+    leftBarrier.receiveShadow = true;
+    rightBarrier.receiveShadow = true;
+    this.group.add(leftBarrier, rightBarrier);
+    this.disposables.push(leftBarrierGeo, rightBarrierGeo);
+
+    const railMat = new THREE.MeshStandardMaterial({
+      color: 0x5b6778,
+      roughness: 0.34,
+      metalness: 0.82,
+      envMapIntensity: 0.85,
+    });
+    const leftRailGeo = this.buildRailRibbon(track, -1);
+    const rightRailGeo = this.buildRailRibbon(track, 1);
+    this.group.add(new THREE.Mesh(leftRailGeo, railMat), new THREE.Mesh(rightRailGeo, railMat));
+    this.disposables.push(leftRailGeo, rightRailGeo, railMat);
+
+    const endGeo = new THREE.BoxGeometry(34, 1.35, 1.2);
+    const first = track.points[0];
+    const startWall = new THREE.Mesh(endGeo, this.barrierMat);
+    startWall.position.set(first.x, first.y + 0.675, first.z);
+    startWall.rotation.y = Math.atan2(-first.tx, -first.tz);
+    const last = track.points[track.points.length - 1];
+    const endWall = new THREE.Mesh(endGeo, this.barrierMat);
+    endWall.position.set(last.x, last.y + 0.675, last.z);
+    endWall.rotation.y = Math.atan2(-last.tx, -last.tz);
+    this.group.add(startWall, endWall);
+    this.disposables.push(endGeo);
+
+    this.buildGantry(track.startPose, 28.5, textures.startBannerMap, 0x38bdf8);
+    this.buildGantry(track.finishPose, 28.5, textures.finishBannerMap, 0xf59e0b);
+    this.buildObstacles(track, textures);
+  }
+
   public isBuildComplete(): boolean {
-    return this.nextBuildStage >= this.totalBuildStages;
+    return this.coreCompleted && this.nextBuildStage >= this.totalBuildStages;
   }
 
   /**
    * Builds one progressive urban district batch per frame so world entry & preview remain responsive.
    */
   public advanceBuildStage(): boolean {
-    if (this.nextBuildStage >= this.totalBuildStages) return false;
+    if (!this.coreCompleted) {
+      this.finishCoreStage();
+      return false;
+    }
+    if (this.nextBuildStage >= this.totalBuildStages) return true;
     const stage = this.nextBuildStage;
     this.nextBuildStage += 1;
     const track = this.track;
     const textures = this.textures;
 
     if (stage === 0) {
-      // Skyway viaduct piers, Harbor Tunnel, grass verges, chevrons & distant skyline
       this.buildViaductSupports(track);
       this.buildHarborTunnel(track, textures);
+    } else if (stage === 1) {
       this.buildGrassVerges(track, textures);
       this.buildCornerChevrons(track, textures);
       const distantResult = this.buildDistantSkyline(track, textures);
       this.distantTowersMesh = distantResult.mesh;
       this.maxDistantTowers = distantResult.count;
       this.setSkylineDensity(this.pendingSkylineRatio);
-    } else if (stage === 1) {
-      // Modular 3D urban buildings
-      this.buildModularBuildings(track, textures);
     } else if (stage === 2) {
-      // Commercial storefronts, gas stations, overpasses & billboards
+      this.buildModularBuildings(track, textures);
+    } else if (stage === 3) {
       this.buildCommercialDistrict(track, textures);
       this.buildGasStations(track);
+    } else if (stage === 4) {
       this.buildOverpassBridge(track, Math.floor(track.points.length * 0.08));
       this.buildOverpassBridge(track, Math.floor(track.points.length * 0.36));
       this.buildOverpassBridge(track, Math.floor(track.points.length * 0.88));
       this.buildBillboards(track, textures);
-    } else if (stage === 3) {
-      // Vegetation, traffic signals, street furniture & street lamps
+    } else if (stage === 5) {
       this.buildVegetation(track);
       this.setVegetationDensity(this.pendingVegetationRatio);
       this.buildTrafficSignals(track);

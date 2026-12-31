@@ -129,45 +129,51 @@ export class ProceduralCollisionAudio {
   }
 
   public update(telemetry: DrivingAudioTelemetry): void {
+    this.updateFromCollisionState(
+      telemetry.collisionCount,
+      telemetry.activeCollision,
+      telemetry.impactSpeed,
+      telemetry.impactSeverity,
+      telemetry.impactSource,
+      telemetry.surface,
+      telemetry.speedMs
+    );
+  }
+
+  public updateFromCollisionState(
+    collisionCount: number,
+    activeCollision: boolean,
+    impactSpeed: number,
+    impactSeverity: number,
+    impactSource: CollisionSourceKind,
+    surface: DrivingSurfaceKind,
+    speedMs: number
+  ): void {
     if (this.disposed || !this.started) return;
     const now = this.ctx.currentTime;
 
     // 1. Discrete collision impacts driven by real collision count/severity
-    const newCount = telemetry.collisionCount;
-    const hitEdge = newCount > this.lastCollisionCount;
+    const hitEdge = collisionCount > this.lastCollisionCount;
     if (hitEdge) {
-      this.lastCollisionCount = newCount;
-      this.triggerImpact(
-        telemetry.impactSpeed,
-        telemetry.impactSeverity,
-        telemetry.impactSource,
-        telemetry.surface
-      );
+      this.lastCollisionCount = collisionCount;
+      this.triggerImpact(impactSpeed, impactSeverity, impactSource, surface);
     } else if (
-      telemetry.activeCollision &&
-      telemetry.impactSource !== 'roof_scrape' &&
-      telemetry.impactSeverity > 0.22 &&
+      activeCollision &&
+      impactSource !== 'roof_scrape' &&
+      impactSeverity > 0.22 &&
       now - this.lastHitTimeSec > 0.22
     ) {
       // Secondary sharp bounce / follow-through impact if severity spikes again
-      this.triggerImpact(
-        telemetry.impactSpeed,
-        telemetry.impactSeverity,
-        telemetry.impactSource,
-        telemetry.surface
-      );
+      this.triggerImpact(impactSpeed, impactSeverity, impactSource, surface);
     }
 
-    // 2. Continuous contact scrape (sidewall brush or overturned roof sliding)
+    // 2. Contact scrape gated strictly to collision/roof contact
     const isScraping =
-      telemetry.activeCollision &&
-      (telemetry.impactSource === 'roof_scrape' || telemetry.speedMs > 2.5);
+      activeCollision && (impactSource === 'roof_scrape' || speedMs > 2.5);
     if (isScraping) {
-      const speedNorm = Math.min(1, Math.abs(telemetry.speedMs) / 42);
+      const speedNorm = Math.min(1, Math.abs(speedMs) / 42);
       const scrapeLevel =
-        telemetry.impactSource === 'roof_scrape'
-          ? 0.16 + speedNorm * 0.36
-          : 0.08 + speedNorm * 0.22;
+        impactSource === 'roof_scrape' ? 0.16 + speedNorm * 0.36 : 0.08 + speedNorm * 0.22;
       this.scrapeFilter.frequency.setTargetAtTime(520 + speedNorm * 540, now, 0.04);
       this.scrapeGain.gain.setTargetAtTime(scrapeLevel, now, 0.035);
     } else {

@@ -28,8 +28,15 @@ export class AudioBus {
   private readonly ultrasonicLP: BiquadFilterNode;
   public readonly limiter: DynamicsCompressorNode;
 
-  public readonly whiteNoiseBuffer: AudioBuffer;
+  private _whiteNoiseBuffer: AudioBuffer | null = null;
   public readonly pinkNoiseBuffer: AudioBuffer;
+
+  public get whiteNoiseBuffer(): AudioBuffer {
+    if (!this._whiteNoiseBuffer) {
+      this._whiteNoiseBuffer = createLoopingWhiteNoiseBuffer(this.ctx, 2.0);
+    }
+    return this._whiteNoiseBuffer;
+  }
 
   private masterVolume = 0.78;
   private muted = false;
@@ -102,8 +109,7 @@ export class AudioBus {
     this.ultrasonicLP.connect(this.limiter);
     this.limiter.connect(this.ctx.destination);
 
-    // Synthesize reusable looping noise buffers once per AudioContext
-    this.whiteNoiseBuffer = createLoopingWhiteNoiseBuffer(this.ctx, 2.0);
+    // Only synthesize pink noise buffer required by collision impacts
     this.pinkNoiseBuffer = createLoopingPinkNoiseBuffer(this.ctx, 2.5);
 
     this.ctx.onstatechange = () => {

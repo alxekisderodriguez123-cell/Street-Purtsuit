@@ -7,6 +7,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { GameHud } from './components/GameHud';
 import { LandscapeGuard } from './components/LandscapeGuard';
 import { MainMenu } from './components/MainMenu';
+import { ScreenTransitionOverlay, useScreenTransition } from './components/ScreenTransition';
+import { StartupIntro } from './components/StartupIntro';
 import { TouchControls } from './components/TouchControls';
 import { GameEngine } from './game/GameEngine';
 import type { EnvironmentPresetId } from './game/environment/EnvironmentPresets';
@@ -66,7 +68,7 @@ const INITIAL_HUD: HudSnapshot = {
   minimapBlips: [],
   audioEnabled: false,
   audioMuted: false,
-  engineAudioState: 'off',
+  musicVolume: 0.65,
   activeControls: {
     left: false,
     right: false,
@@ -110,13 +112,20 @@ export default function App() {
 
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [screenMode, setScreenMode] = useState<GameScreenMode>('menu');
+  const [showIntro, setShowIntro] = useState(true);
   const [trackPoints, setTrackPoints] = useState<TrackPoint[]>([]);
   const [showTelemetry, setShowTelemetry] = useState(false);
   const [contextLost, setContextLost] = useState(false);
   const [initError, setInitError] = useState<string | null>(null);
+  const { phase: transitionPhase, isTransitioning, fadeDurationMs, runTransition } =
+    useScreenTransition();
 
   const toggleTelemetry = useCallback(() => {
     setShowTelemetry((prev) => !prev);
+  }, []);
+
+  const handleIntroComplete = useCallback(() => {
+    setShowIntro(false);
   }, []);
 
   useEffect(() => {
@@ -164,6 +173,10 @@ export default function App() {
     engineRef.current?.toggleAudio();
   }, []);
 
+  const handleChangeMusicVolume = useCallback((volume: number) => {
+    engineRef.current?.setMusicVolume(volume);
+  }, []);
+
   const handleCycleQuality = useCallback(() => {
     const engine = engineRef.current;
     if (!engine) return;
@@ -176,22 +189,39 @@ export default function App() {
     engineRef.current?.setGraphicsQuality(quality);
   }, []);
 
-  const handleChangeMode = useCallback((nextMode: GameScreenMode) => {
-    engineRef.current?.setScreenMode(nextMode);
-    setScreenMode(nextMode);
-    if (nextMode !== 'race') {
-      setShowTelemetry(false);
-    }
-  }, []);
+  const handleChangeMode = useCallback(
+    (nextMode: GameScreenMode) => {
+      if (isTransitioning || nextMode === screenMode) return;
+      engineRef.current?.prepareAudioForGesture();
+      runTransition({
+        onSwitch: () => {
+          engineRef.current?.setScreenMode(nextMode);
+          setScreenMode(nextMode);
+          if (nextMode !== 'race') {
+            setShowTelemetry(false);
+          }
+        },
+        isReady: () => engineRef.current?.isScreenReady(nextMode) ?? true,
+      });
+    },
+    [isTransitioning, runTransition, screenMode]
+  );
 
   const handleReturnToMenu = useCallback(() => {
     handleChangeMode('menu');
   }, [handleChangeMode]);
 
   const handleStartRace = useCallback(() => {
-    engineRef.current?.startRace();
-    setScreenMode('race');
-  }, []);
+    if (isTransitioning) return;
+    engineRef.current?.prepareAudioForGesture();
+    runTransition({
+      onSwitch: () => {
+        engineRef.current?.startRace();
+        setScreenMode('race');
+      },
+      isReady: () => engineRef.current?.isScreenReady('race') ?? true,
+    });
+  }, [isTransitioning, runTransition]);
 
   const handleSelectDifficulty = useCallback((difficulty: RaceDifficulty) => {
     engineRef.current?.setDifficulty(difficulty);
@@ -251,6 +281,7 @@ export default function App() {
         difficulty={hud.difficulty}
         totalLengthMeters={hud.totalLengthMeters}
         audioMuted={hud.audioMuted}
+        musicVolume={hud.musicVolume}
         headlightMode={hud.headlightMode}
         onChangeMode={handleChangeMode}
         onStartRace={handleStartRace}
@@ -260,6 +291,7 @@ export default function App() {
         onCycleQuality={handleCycleQuality}
         onSelectQuality={handleSelectQuality}
         onToggleAudio={handleToggleAudio}
+        onChangeMusicVolume={handleChangeMusicVolume}
         onToggleHeadlights={handleToggleHeadlights}
         onOrbitGarage={handleOrbitGarage}
         onZoomGarage={handleZoomGarage}
@@ -288,6 +320,9 @@ export default function App() {
           />
         </>
       )}
+
+      <ScreenTransitionOverlay phase={transitionPhase} fadeDurationMs={fadeDurationMs} />
+      {showIntro && <StartupIntro onComplete={handleIntroComplete} />}
 
       <LandscapeGuard />
     </div>

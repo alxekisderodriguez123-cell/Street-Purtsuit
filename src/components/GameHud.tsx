@@ -187,16 +187,16 @@ export function GameHud({
             <button
               type="button"
               onClick={onToggleAudio}
-              aria-label={hud.audioEnabled ? 'Silenciar motor' : 'Activar audio del motor'}
-              aria-pressed={hud.audioEnabled}
+              aria-label={hud.audioMuted ? 'Activar audio' : 'Silenciar audio'}
+              aria-pressed={!hud.audioMuted && hud.audioEnabled}
               className={`liquid-glass-hud flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                hud.audioEnabled
+                !hud.audioMuted && hud.audioEnabled
                   ? '!border-sky-400/60 !bg-sky-500/20 text-sky-100'
                   : 'text-slate-200 hover:!border-white/35 hover:text-white'
               }`}
-              title="Audio del motor (tecla M)"
+              title="Audio (tecla M)"
             >
-              {hud.audioEnabled ? (
+              {!hud.audioMuted && hud.audioEnabled ? (
                 <Volume2 className="h-3.5 w-3.5" />
               ) : (
                 <VolumeX className="h-3.5 w-3.5" />
@@ -396,7 +396,7 @@ export function GameHud({
           )}
 
           <div className="mt-2 flex items-center justify-between border-t border-white/10 pt-1.5 text-[10px] text-slate-400">
-            <span>Motor: {hud.engineAudioState}</span>
+            <span>Audio: {hud.audioMuted ? 'Mute' : hud.audioEnabled ? 'Activo' : 'Listo'}</span>
             <span>H/L · M · R · T</span>
           </div>
         </div>

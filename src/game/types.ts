@@ -290,7 +290,7 @@ export interface HudSnapshot {
   minimapBlips: MiniMapBlip[];
   audioEnabled: boolean;
   audioMuted: boolean;
-  engineAudioState: string;
+  musicVolume: number;
   perf?: PerfDiagnostics;
   activeControls: {
     left: boolean;
