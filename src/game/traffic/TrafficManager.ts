@@ -259,6 +259,7 @@ export class TrafficManager {
       u.roadSlope = post.roadSlope;
       u.halfWidth = post.halfWidth;
       u.surface = post.surface;
+      ps.y += (post.roadY - ps.y) * Math.min(1, 18 * safeDt);
     }
   }
 

@@ -72,17 +72,87 @@ export const GRAPHICS_PRESETS: Record<GraphicsQuality, GraphicsPreset> = {
   },
 };
 
-export function detectSoftwareWebGL(): boolean {
-  if (typeof document === 'undefined') return false;
+export interface WebGLDiagInfo {
+  isSoftwareGl: boolean;
+  renderer: string;
+  vendor: string;
+  webglVersion: string;
+  debugInfoAvailable: boolean;
+  reason: string;
+}
+
+const SOFTWARE_RENDERER_PATTERN =
+  /SwiftShader|llvmpipe|softpipe|Software Rasterizer|Microsoft Basic Render|Subzero/i;
+
+/**
+ * Inspects an active WebGLRenderingContext / WebGL2RenderingContext to determine
+ * whether it is genuinely software-rasterized. Never returns true merely because
+ * WEBGL_debug_renderer_info is unavailable or an optional feature throws.
+ */
+export function inspectWebGLRenderer(
+  gl: WebGLRenderingContext | WebGL2RenderingContext | null | undefined
+): WebGLDiagInfo {
+  if (!gl) {
+    return {
+      isSoftwareGl: false,
+      renderer: 'unknown',
+      vendor: 'unknown',
+      webglVersion: 'none',
+      debugInfoAvailable: false,
+      reason: 'no-context',
+    };
+  }
   try {
-    const gl = document.createElement('canvas').getContext('webgl2');
-    if (!gl) return true;
+    const isWebGL2 =
+      typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext;
+    const webglVersion = isWebGL2 ? 'WebGL2' : 'WebGL1';
     const ext = gl.getExtension('WEBGL_debug_renderer_info');
-    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
-    const gpu = String(gl.getParameter(param));
-    gl.getExtension('WEBGL_lose_context')?.loseContext();
-    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+    const maskedRenderer = String(gl.getParameter(gl.RENDERER) ?? '');
+    const maskedVendor = String(gl.getParameter(gl.VENDOR) ?? '');
+    const renderer = ext
+      ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) ?? maskedRenderer)
+      : maskedRenderer;
+    const vendor = ext
+      ? String(gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) ?? maskedVendor)
+      : maskedVendor;
+
+    const matchedSoftware = SOFTWARE_RENDERER_PATTERN.test(renderer);
+    return {
+      isSoftwareGl: matchedSoftware,
+      renderer: renderer || 'unknown',
+      vendor: vendor || 'unknown',
+      webglVersion,
+      debugInfoAvailable: Boolean(ext),
+      reason: matchedSoftware ? 'matched-software-renderer' : 'hardware-or-unmasked-safe',
+    };
   } catch {
-    return true;
+    return {
+      isSoftwareGl: false,
+      renderer: 'unknown',
+      vendor: 'unknown',
+      webglVersion: 'unknown',
+      debugInfoAvailable: false,
+      reason: 'inspection-error-assumed-hardware',
+    };
   }
 }
+
+export function detectSoftwareWebGL(
+  existingGl?: WebGLRenderingContext | WebGL2RenderingContext | null
+): boolean {
+  if (existingGl) {
+    return inspectWebGLRenderer(existingGl).isSoftwareGl;
+  }
+  if (typeof document === 'undefined') return false;
+  try {
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+    if (!gl) return false;
+    const info = inspectWebGLRenderer(gl);
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return info.isSoftwareGl;
+  } catch {
+    return false;
+  }
+}
+

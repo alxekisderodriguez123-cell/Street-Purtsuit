@@ -137,17 +137,27 @@ export class WorldMesh {
   private readonly buildingMats: THREE.MeshStandardMaterial[] = [];
   private readonly buildingBaseEmissive: number[] = [];
   private readonly buildingBaseClearcoatRough: number[] = [];
-  private readonly distantTowersMesh: THREE.InstancedMesh;
-  private readonly maxDistantTowers: number;
+  private distantTowersMesh: THREE.InstancedMesh | null = null;
+  private maxDistantTowers = 0;
 
   private readonly vegetationMeshes: Array<{ mesh: THREE.InstancedMesh; maxCount: number }> = [];
   private readonly disposables: Array<THREE.BufferGeometry | THREE.Material> = [];
+  private readonly track: TrackLayout;
+  private readonly textures: ProceduralTextureSet;
+  private pendingSkylineRatio = 1.0;
+  private pendingVegetationRatio = 1.0;
+  private nextBuildStage = 0;
+  public readonly totalBuildStages = 4;
+  private lastEnvPreset: { preset: EnvironmentPreset; wetStrength: number; fogDensity?: number } | null = null;
 
   constructor(
     track: TrackLayout,
     textures: ProceduralTextureSet,
-    moonDirection: THREE.Vector3 = new THREE.Vector3(-0.34, 0.34, -0.88).normalize()
+    moonDirection: THREE.Vector3 = new THREE.Vector3(-0.34, 0.34, -0.88).normalize(),
+    staged = false
   ) {
+    this.track = track;
+    this.textures = textures;
     // 1. Split mainland ground planes leaving an OPEN Harbor Waterfront Bay under the overpass (z: -2410 .. -3420)
     const groundMat = new THREE.MeshStandardMaterial({
       map: textures.groundMap,
@@ -205,12 +215,6 @@ export class WorldMesh {
     road.receiveShadow = true;
     this.group.add(road);
     this.disposables.push(roadGeo, this.roadMat);
-
-    // 3. Elevated Skyway viaduct underside deck & reinforced concrete support piers dipping cleanly into the bay
-    this.buildViaductSupports(track);
-
-    // 4. Enclosed curved Harbor Tunnel with warm sodium practical lighting & portal headers
-    this.buildHarborTunnel(track, textures);
 
     // 5. Raised concrete sidewalks (following road elevation)
     const sidewalkMat = new THREE.MeshStandardMaterial({
@@ -296,46 +300,68 @@ export class WorldMesh {
     });
     this.disposables.push(this.lampPoolCoolMat, this.lampPoolWarmMat);
 
-    // 9. Textured grass verges & landscaping strips filling empty roadside ground
-    this.buildGrassVerges(track, textures);
-
-    // 10. Modular 3D urban building architecture (Fresnel glass, columns, ledges, lobbies, parapets)
-    this.buildModularBuildings(track, textures);
-
-    // 11. Dense commercial district (12 diverse Manhattan storefronts, awnings, parking & spills)
-    this.buildCommercialDistrict(track, textures);
-
-    // 12. Illuminated Manhattan-style roadside gas stations
-    this.buildGasStations(track);
-
-    // 13. Overhead traffic signal intersections & painted crosswalk stripes
-    this.buildTrafficSignals(track);
-
-    // 14. Distant metropolitan skyline layer
-    const distantResult = this.buildDistantSkyline(track, textures);
-    this.distantTowersMesh = distantResult.mesh;
-    this.maxDistantTowers = distantResult.count;
-
-    // 15. Urban vegetation (curved palms, broadleaf trees, planters & verge bushes)
-    this.buildVegetation(track);
-
-    // 16. Roadside street furniture (bollards, lit bus shelters, benches & bins)
-    this.buildStreetFurniture(track, textures);
-
-    // 17. Overhead cross-highway bridges & Manhattan LED billboards
-    this.buildOverpassBridge(track, Math.floor(track.points.length * 0.08));
-    this.buildOverpassBridge(track, Math.floor(track.points.length * 0.36));
-    this.buildOverpassBridge(track, Math.floor(track.points.length * 0.88));
-    this.buildBillboards(track, textures);
-
-    // 18. Warm & cool cantilever streetlights
-    this.buildStreetLamps(track);
-
-    // 19. Reflective amber corner directional chevron signs
-    this.buildCornerChevrons(track, textures);
-
-    // 20. Rigid hazard blocks along route
+    // 8b. Rigid hazard blocks along route (needed immediately for track readability/collisions)
     this.buildObstacles(track, textures);
+
+    if (!staged) {
+      while (this.nextBuildStage < this.totalBuildStages) {
+        this.advanceBuildStage();
+      }
+    }
+  }
+
+  public isBuildComplete(): boolean {
+    return this.nextBuildStage >= this.totalBuildStages;
+  }
+
+  /**
+   * Builds one progressive urban district batch per frame so world entry & preview remain responsive.
+   */
+  public advanceBuildStage(): boolean {
+    if (this.nextBuildStage >= this.totalBuildStages) return false;
+    const stage = this.nextBuildStage;
+    this.nextBuildStage += 1;
+    const track = this.track;
+    const textures = this.textures;
+
+    if (stage === 0) {
+      // Skyway viaduct piers, Harbor Tunnel, grass verges, chevrons & distant skyline
+      this.buildViaductSupports(track);
+      this.buildHarborTunnel(track, textures);
+      this.buildGrassVerges(track, textures);
+      this.buildCornerChevrons(track, textures);
+      const distantResult = this.buildDistantSkyline(track, textures);
+      this.distantTowersMesh = distantResult.mesh;
+      this.maxDistantTowers = distantResult.count;
+      this.setSkylineDensity(this.pendingSkylineRatio);
+    } else if (stage === 1) {
+      // Modular 3D urban buildings
+      this.buildModularBuildings(track, textures);
+    } else if (stage === 2) {
+      // Commercial storefronts, gas stations, overpasses & billboards
+      this.buildCommercialDistrict(track, textures);
+      this.buildGasStations(track);
+      this.buildOverpassBridge(track, Math.floor(track.points.length * 0.08));
+      this.buildOverpassBridge(track, Math.floor(track.points.length * 0.36));
+      this.buildOverpassBridge(track, Math.floor(track.points.length * 0.88));
+      this.buildBillboards(track, textures);
+    } else if (stage === 3) {
+      // Vegetation, traffic signals, street furniture & street lamps
+      this.buildVegetation(track);
+      this.setVegetationDensity(this.pendingVegetationRatio);
+      this.buildTrafficSignals(track);
+      this.buildStreetFurniture(track, textures);
+      this.buildStreetLamps(track);
+    }
+
+    if (this.lastEnvPreset) {
+      this.applyEnvironment(
+        this.lastEnvPreset.preset,
+        this.lastEnvPreset.wetStrength,
+        this.lastEnvPreset.fogDensity
+      );
+    }
+    return this.nextBuildStage >= this.totalBuildStages;
   }
 
   public update(elapsedSec: number): void {
@@ -356,6 +382,7 @@ export class WorldMesh {
   }
 
   public applyEnvironment(preset: EnvironmentPreset, wetStrength: number, fogDensity?: number): void {
+    this.lastEnvPreset = { preset, wetStrength, fogDensity };
     this.waterfrontWater.applyEnvironment(preset, fogDensity);
 
     this.roadMat.envMapIntensity = 1.24 * wetStrength * preset.roadEnvIntensityScale;
@@ -381,7 +408,6 @@ export class WorldMesh {
     this.buildingMats.forEach((m, i) => {
       const baseEm = this.buildingBaseEmissive[i] ?? 1.0;
       m.emissiveIntensity = baseEm * preset.buildingEmissiveScale;
-      // Softened building envMapIntensity + controlled clearcoat roughness eliminates harsh moon glare!
       m.envMapIntensity = preset.buildingEnvIntensity * Math.max(0.65, wetStrength);
       if ('clearcoatRoughness' in m) {
         const pm = m as THREE.MeshPhysicalMaterial;
@@ -392,6 +418,8 @@ export class WorldMesh {
   }
 
   public setSkylineDensity(ratio: number): void {
+    this.pendingSkylineRatio = ratio;
+    if (!this.distantTowersMesh) return;
     this.distantTowersMesh.count = Math.max(
       18,
       Math.floor(this.maxDistantTowers * THREE.MathUtils.clamp(ratio, 0.4, 1.0))
@@ -399,6 +427,7 @@ export class WorldMesh {
   }
 
   public setVegetationDensity(ratio: number): void {
+    this.pendingVegetationRatio = ratio;
     const clamped = THREE.MathUtils.clamp(ratio, 0.4, 1.0);
     this.vegetationMeshes.forEach(({ mesh, maxCount }) => {
       mesh.count = Math.max(1, Math.floor(maxCount * clamped));

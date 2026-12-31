@@ -45,6 +45,7 @@ export interface PoliceUnitEntity {
   aimWorldX: number;
   aimWorldY: number;
   aimWorldZ: number;
+  aimInitialized: boolean;
 }
 
 export interface PoliceShotEvent {
@@ -209,12 +210,21 @@ export class PursuitManager {
       u.targetId = target.id;
 
       const ts = target.physics.state;
-      const aimX = ts.x;
-      const aimY = ts.y + 0.72 + (ts.bounceY ?? 0);
-      const aimZ = ts.z;
-      u.aimWorldX = aimX;
-      u.aimWorldY = aimY;
-      u.aimWorldZ = aimZ;
+      const desiredAimX = ts.x + ts.vx * 0.08;
+      const desiredAimY = ts.y + 0.72 + (ts.bounceY ?? 0);
+      const desiredAimZ = ts.z + ts.vz * 0.08;
+      // Imperfect lagged aim tracking (player sharp swerves & braking outrun cruiser aim cleanly)
+      if (!u.aimInitialized) {
+        u.aimWorldX = desiredAimX;
+        u.aimWorldY = desiredAimY;
+        u.aimWorldZ = desiredAimZ;
+        u.aimInitialized = true;
+      } else {
+        const aimAlpha = Math.min(1, safeDt * 4.8);
+        u.aimWorldX += (desiredAimX - u.aimWorldX) * aimAlpha;
+        u.aimWorldY += (desiredAimY - u.aimWorldY) * aimAlpha;
+        u.aimWorldZ += (desiredAimZ - u.aimWorldZ) * aimAlpha;
+      }
 
       const stepRes = u.ai.step({
         dt: safeDt,
@@ -254,8 +264,9 @@ export class PursuitManager {
       u.roadY = uPost.roadY;
       u.roadSlope = uPost.roadSlope;
       u.surface = uPost.surface;
+      u.physics.state.y += (uPost.roadY - u.physics.state.y) * Math.min(1, 18 * safeDt);
 
-      // Weapon fire -> projectile toward assigned competitor (Player or CPU rival!)
+      // Weapon fire -> projectile toward lagged aim point with LOS & evasion scaling
       if (stepRes.fireShotNow && !u.wrecked) {
         const resolved = muzzleWorldResolver ? muzzleWorldResolver(u.id) : null;
         const us = u.physics.state;
@@ -269,29 +280,67 @@ export class PursuitManager {
         const oy = resolved ? resolved.y : fallbackY;
         const oz = resolved ? resolved.z : fallbackZ;
 
-        this.projectiles.spawnShot(
-          ox,
-          oy,
-          oz,
-          aimX,
-          aimY,
-          aimZ,
-          tier.hitProbability,
-          tier.bulletDamage
-        );
-
-        const distToPlayer = Math.hypot(ps.x - ox, ps.z - oz);
-        if (target.isPlayer || distToPlayer < 45) {
-          this.underFireTimer = 0.65;
+        // Check simple 2D segment line-of-sight against traffic/barriers between police and target
+        const segX = u.aimWorldX - ox;
+        const segZ = u.aimWorldZ - oz;
+        const segLenSq = Math.max(1, segX * segX + segZ * segZ);
+        let hasClearLos = Math.abs(u.physics.state.y - ts.y) < 3.5;
+        if (hasClearLos) {
+          for (let obIdx = 0; obIdx < obstacles.length; obIdx++) {
+            const ob = obstacles[obIdx];
+            if (ob.id === u.id || ob.id === target.id) continue;
+            if (ob.kind !== 'traffic' && ob.kind !== 'obstacle') continue;
+            const px = ob.x - ox;
+            const pz = ob.z - oz;
+            const proj = (px * segX + pz * segZ) / segLenSq;
+            if (proj <= 0.08 || proj >= 0.94) continue;
+            const perpSq = (px - segX * proj) * (px - segX * proj) + (pz - segZ * proj) * (pz - segZ * proj);
+            const blockR = ob.halfWidth + 0.45;
+            if (perpSq < blockR * blockR) {
+              hasClearLos = false;
+              break;
+            }
+          }
         }
-        this.frameShots.push({
-          unitId: u.id,
-          targetId: target.id,
-          originX: ox,
-          originY: oy,
-          originZ: oz,
-          distanceToPlayer: distToPlayer,
-        });
+
+        if (hasClearLos) {
+          const speedPenalty = Math.min(0.45, ts.speed / 120);
+          const lateralEvasion = Math.min(0.48, Math.abs(ts.localLateralSpeed) / 14 + Math.abs(ts.yawRate) * 0.35);
+          const accuracyFactor = Math.max(0.28, 1.0 - speedPenalty - lateralEvasion);
+          const instabilityPenalty = Math.min(
+            0.72,
+            Math.abs(us.rollAngle) * 1.4 +
+              Math.abs(us.bodySlipAngleDeg) / 40 +
+              (us.activeCollision ? 0.35 : 0) +
+              Math.min(0.25, Math.abs(us.speed - ts.speed) / 40)
+          );
+
+          this.projectiles.spawnShot(
+            ox,
+            oy,
+            oz,
+            u.aimWorldX,
+            u.aimWorldY,
+            u.aimWorldZ,
+            tier.hitProbability,
+            tier.bulletDamage,
+            accuracyFactor,
+            instabilityPenalty
+          );
+
+          const distToPlayer = Math.hypot(ps.x - ox, ps.z - oz);
+          if (target.isPlayer || distToPlayer < 45) {
+            this.underFireTimer = 0.65;
+          }
+          this.frameShots.push({
+            unitId: u.id,
+            targetId: target.id,
+            originX: ox,
+            originY: oy,
+            originZ: oz,
+            distanceToPlayer: distToPlayer,
+          });
+        }
       }
     }
   }
@@ -562,6 +611,7 @@ export class PursuitManager {
       aimWorldX: ts.x,
       aimWorldY: ts.y + 0.72,
       aimWorldZ: ts.z,
+      aimInitialized: false,
     };
 
     this.units.push(unit);

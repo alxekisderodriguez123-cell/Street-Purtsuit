@@ -422,13 +422,18 @@ export class PoliceAI {
     this.outInput.handbrake = 0;
 
     // --- 3. Tactical Police Officer Weapon State Machine ---
+    // Require reasonable range, lateral sightline (not obscured far around sharp tunnel bends), and upright cruiser
+    const hasReasonableSightline = Math.abs(policeLatOffset - targetLatOffset) < 12 && Math.abs(alongDelta) < 58;
     const canEngageWeapon =
       tier.weaponsAuthorized &&
       !targetState.isDestroyed &&
       (this.aiState === 'pursuit' || this.aiState === 'interception' || this.aiState === 'aggressive_engagement') &&
-      distToTarget < 64 &&
-      distToTarget > 4.2 &&
-      Math.abs(Math.sin(policeState.rollAngle)) < 0.32;
+      hasReasonableSightline &&
+      distToTarget < 58 &&
+      distToTarget > 5.0 &&
+      Math.abs(Math.sin(policeState.rollAngle)) < 0.24 &&
+      !policeState.activeCollision &&
+      this.cachedAvoidance.riskLevel < 0.72;
 
     const fireShotNow = this.updateWeaponMachine(safeDt, distToTarget, canEngageWeapon, tier);
 
@@ -472,14 +477,14 @@ export class PoliceAI {
         break;
       }
       case 'raising': {
-        if (this.weaponStateTimer >= 0.28) {
+        if (this.weaponStateTimer >= 0.34) {
           this.weaponState = 'aiming';
           this.weaponStateTimer = 0;
         }
         break;
       }
       case 'aiming': {
-        if (this.weaponStateTimer >= 0.24) {
+        if (this.weaponStateTimer >= 0.42) {
           this.weaponState = 'firing';
           this.weaponStateTimer = 0;
           fireShotNow = true;
@@ -488,14 +493,14 @@ export class PoliceAI {
         break;
       }
       case 'firing': {
-        if (this.weaponStateTimer >= 0.08) {
+        if (this.weaponStateTimer >= 0.09) {
           this.weaponState = 'recoil';
           this.weaponStateTimer = 0;
         }
         break;
       }
       case 'recoil': {
-        if (this.weaponStateTimer >= 0.14) {
+        if (this.weaponStateTimer >= 0.19) {
           if (this.roundsLeftInBurst > 0) {
             this.weaponState = 'firing';
             this.weaponStateTimer = 0;
@@ -504,7 +509,7 @@ export class PoliceAI {
           } else {
             this.weaponState = 'returning';
             this.weaponStateTimer = 0;
-            this.fireCooldown = tier.fireIntervalSec * (0.85 + Math.random() * 0.3);
+            this.fireCooldown = tier.fireIntervalSec * (0.85 + Math.random() * 0.35);
           }
         }
         break;

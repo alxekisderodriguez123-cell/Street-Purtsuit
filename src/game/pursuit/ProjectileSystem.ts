@@ -79,7 +79,9 @@ export class ProjectileSystem {
     targetY: number,
     targetZ: number,
     hitProbability: number,
-    damage: number
+    damage: number,
+    accuracyFactor = 1.0,
+    instabilityPenalty = 0.0
   ): void {
     const slot = this.slots[this.cursor];
     this.cursor = (this.cursor + 1) % MAX_PROJECTILES;
@@ -87,16 +89,27 @@ export class ProjectileSystem {
     const dx = targetX - originX;
     const dy = targetY - originY;
     const dz = targetZ - originZ;
-
-    // Controlled dispersion: near-misses streak vividly past the car; calibrated hits connect realistically
-    const isIntentionalHit = Math.random() < hitProbability;
-    const spreadRad = isIntentionalHit ? 0.014 : 0.075 + Math.random() * 0.06;
-    const dirSign = Math.random() < 0.5 ? -1 : 1;
-    const baseAngle = Math.atan2(dx, dz) + dirSign * (isIntentionalHit ? (Math.random() - 0.5) * spreadRad : spreadRad);
     const horizLen = Math.max(0.5, Math.hypot(dx, dz));
-    const elevAngle = Math.atan2(dy, horizLen) + (Math.random() - 0.5) * 0.025;
 
-    const speed = 115; // crisp visible tracer bolt speed (m/s)
+    // Distance falloff: close engagement (<16m) stays dangerous, long range (>45m) degrades naturally
+    const distFactor = Math.max(0.32, Math.min(1.0, 1.0 - (horizLen - 14) / 68));
+    const effectiveHitProb = Math.max(
+      0.04,
+      Math.min(0.42, hitProbability * distFactor * Math.max(0.25, Math.min(1.0, accuracyFactor)) * (1 - Math.min(0.75, instabilityPenalty)))
+    );
+
+    // Realistic dynamic dispersion: even intended hits carry angular spread (no laser locks)
+    const isIntentionalHit = Math.random() < effectiveHitProb;
+    const baseSpread = isIntentionalHit
+      ? 0.036 + instabilityPenalty * 0.055 + (horizLen / 64) * 0.018
+      : 0.095 + Math.random() * 0.095 + instabilityPenalty * 0.07;
+    const dirSign = Math.random() < 0.5 ? -1 : 1;
+    const baseAngle =
+      Math.atan2(dx, dz) +
+      (isIntentionalHit ? (Math.random() - 0.5) * 2 * baseSpread : dirSign * baseSpread);
+    const elevAngle = Math.atan2(dy, horizLen) + (Math.random() - 0.5) * (isIntentionalHit ? 0.032 : 0.055);
+
+    const speed = 110; // crisp visible tracer bolt speed (m/s)
     const cosE = Math.cos(elevAngle);
 
     slot.active = true;

@@ -53,6 +53,7 @@ function seededRand(seedInit: number): () => number {
 
 /**
  * Generates a linear normal map from a grayscale height canvas using Sobel differences.
+ * Direct flat-buffer indexing avoids 262k closure & modulo overhead on mobile CPUs.
  */
 function buildNormalFromHeight(heightCanvas: HTMLCanvasElement, strength: number): THREE.CanvasTexture {
   const w = heightCanvas.width;
@@ -63,23 +64,25 @@ function buildNormalFromHeight(heightCanvas: HTMLCanvasElement, strength: number
   const [outCanvas, outCtx] = makeCanvas(w, h);
   const outImg = outCtx.createImageData(w, h);
   const out = outImg.data;
-
-  const sample = (x: number, y: number): number => {
-    const cx = ((x % w) + w) % w;
-    const cy = ((y % h) + h) % h;
-    return srcData[(cy * w + cx) * 4] / 255;
-  };
+  const inv255 = strength / 255;
 
   for (let y = 0; y < h; y++) {
+    const ym1 = y === 0 ? h - 1 : y - 1;
+    const yp1 = y === h - 1 ? 0 : y + 1;
+    const row = y * w;
+    const rowUp = ym1 * w;
+    const rowDn = yp1 * w;
+
     for (let x = 0; x < w; x++) {
-      const dx = (sample(x + 1, y) - sample(x - 1, y)) * strength;
-      const dy = (sample(x, y + 1) - sample(x, y - 1)) * strength;
-      const nz = 1.0;
-      const invLen = 1.0 / Math.sqrt(dx * dx + dy * dy + nz * nz);
-      const idx = (y * w + x) * 4;
+      const xm1 = x === 0 ? w - 1 : x - 1;
+      const xp1 = x === w - 1 ? 0 : x + 1;
+      const dx = (srcData[(row + xp1) * 4] - srcData[(row + xm1) * 4]) * inv255;
+      const dy = (srcData[(rowDn + x) * 4] - srcData[(rowUp + x) * 4]) * inv255;
+      const invLen = 1.0 / Math.sqrt(dx * dx + dy * dy + 1.0);
+      const idx = (row + x) * 4;
       out[idx] = Math.round(((-dx * invLen) * 0.5 + 0.5) * 255);
       out[idx + 1] = Math.round(((-dy * invLen) * 0.5 + 0.5) * 255);
-      out[idx + 2] = Math.round(((nz * invLen) * 0.5 + 0.5) * 255);
+      out[idx + 2] = Math.round((invLen * 0.5 + 0.5) * 255);
       out[idx + 3] = 255;
     }
   }
@@ -88,6 +91,52 @@ function buildNormalFromHeight(heightCanvas: HTMLCanvasElement, strength: number
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
   return tex;
+}
+
+/**
+ * Direct ImageData rectangle grain painter (eliminates 40k+ string allocations & fillRect calls).
+ */
+function paintSolidAndGrain(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  baseR: number,
+  baseG: number,
+  baseB: number,
+  count: number,
+  gw: number,
+  gh: number,
+  rand: () => number,
+  colorFn: (r: number) => [number, number, number]
+): void {
+  const img = ctx.createImageData(w, h);
+  const d = img.data;
+  const total = w * h * 4;
+  for (let i = 0; i < total; i += 4) {
+    d[i] = baseR;
+    d[i + 1] = baseG;
+    d[i + 2] = baseB;
+    d[i + 3] = 255;
+  }
+  for (let i = 0; i < count; i++) {
+    const x0 = Math.floor(rand() * w);
+    const y0 = Math.floor(rand() * h);
+    const [cr, cg, cb] = colorFn(rand());
+    for (let dy = 0; dy < gh; dy++) {
+      const py = y0 + dy;
+      if (py >= h) break;
+      const rowOff = py * w;
+      for (let dx = 0; dx < gw; dx++) {
+        const px = x0 + dx;
+        if (px >= w) break;
+        const idx = (rowOff + px) * 4;
+        d[idx] = cr;
+        d[idx + 1] = cg;
+        d[idx + 2] = cb;
+      }
+    }
+  }
+  ctx.putImageData(img, 0, 0);
 }
 
 function buildBuildingTextureSet(
@@ -424,10 +473,16 @@ export function createVehicleTextures(maxAnisotropy: number): VehicleTextureSet 
   };
 }
 
-export function createProceduralTextures(
+export interface StagedTextureBuilder {
+  readonly textures: ProceduralTextureSet;
+  readonly totalDeferredBatches: number;
+  buildBatch: (batchIndex: number) => void;
+}
+
+export function createStagedProceduralTextures(
   maxAnisotropy: number,
   sharedVehicleTextures?: VehicleTextureSet
-): ProceduralTextureSet {
+): StagedTextureBuilder {
   const aniso = Math.max(1, Math.min(8, maxAnisotropy));
   const rand = seededRand(8821);
 
@@ -438,29 +493,19 @@ export function createProceduralTextures(
   const [heightCanvas, hCtx] = makeCanvas(512, 512);
   const [rrCanvas, rrCtx] = makeCanvas(512, 512);
 
-  rCtx.fillStyle = '#181e28';
-  rCtx.fillRect(0, 0, rw, rh);
-  hCtx.fillStyle = '#808080';
-  hCtx.fillRect(0, 0, 512, 512);
+  // Fast ImageData aggregate micro-grain (eliminates 40,000 fillStyle allocations)
+  paintSolidAndGrain(rCtx, rw, rh, 24, 30, 40, 24000, 2, 2, rand, (r) => {
+    const v = 18 + Math.floor(r * 24);
+    return [v, v + 5, v + 12];
+  });
+  paintSolidAndGrain(hCtx, 512, 512, 128, 128, 128, 16000, 2, 2, rand, (r) => {
+    const hv = 95 + Math.floor(r * 68);
+    return [hv, hv, hv];
+  });
+
   // Base damp asphalt roughness (~0.62) for stronger contrast against glossy rain puddles
   rrCtx.fillStyle = '#9e9e9e';
   rrCtx.fillRect(0, 0, 512, 512);
-
-  // Fine asphalt stone aggregate micro-grain
-  for (let i = 0; i < 24000; i++) {
-    const x = rand() * rw;
-    const y = rand() * rh;
-    const v = 18 + Math.floor(rand() * 24);
-    rCtx.fillStyle = `rgb(${v},${v + 5},${v + 12})`;
-    rCtx.fillRect(x, y, 2, 2);
-  }
-  for (let i = 0; i < 16000; i++) {
-    const x = rand() * 512;
-    const y = rand() * 512;
-    const hv = 95 + Math.floor(rand() * 68);
-    hCtx.fillStyle = `rgb(${hv},${hv},${hv})`;
-    hCtx.fillRect(x, y, 2, 2);
-  }
 
   // Subtle asphalt patch variations & tar cracks
   rCtx.strokeStyle = 'rgba(6, 9, 14, 0.55)';
@@ -665,22 +710,17 @@ export function createProceduralTextures(
   groundMap.colorSpace = THREE.SRGBColorSpace;
   groundMap.anisotropy = aniso;
 
-  // 5. Three architectural skyscraper texture sets
-  const buildings: [BuildingTextureSet, BuildingTextureSet, BuildingTextureSet] = [
-    buildBuildingTextureSet(0, aniso),
-    buildBuildingTextureSet(1, aniso),
-    buildBuildingTextureSet(2, aniso),
-  ];
+  // 5–19 Deferred non-critical world textures built incrementally in light batches
+  const dummyCanvas = makeCanvas(4, 4)[0];
+  const placeholderTex = new THREE.CanvasTexture(dummyCanvas);
 
-  // 6. Original Manhattan-style commercial LED billboards (zero copyrighted brands)
-  const billboards = [
-    buildBillboardTexture('MIDTOWN LIVE', 'BROADWAY STAGE', '#1e1b4b', '#0f172a', '#f59e0b', aniso),
-    buildBillboardTexture('ROAST NYC', 'ESPRESSO BAR', '#2b1914', '#141112', '#fbbf24', aniso),
-    buildBillboardTexture('ATELIER 5TH', 'AUTUMN EDIT', '#14212e', '#0f172a', '#f8fafc', aniso),
-    buildBillboardTexture('METRO CINEMA', 'NOW PLAYING', '#2d1220', '#111420', '#fb7185', aniso),
-    buildBillboardTexture('PULSE AUDIO', 'STUDIO PRO', '#0c2334', '#0b1322', '#38bdf8', aniso),
-    buildBillboardTexture('SKYLINE HOTEL', 'MANHATTAN', '#172520', '#0f1722', '#34d399', aniso),
+  const buildings: [BuildingTextureSet, BuildingTextureSet, BuildingTextureSet] = [
+    { map: placeholderTex, emissiveMap: placeholderTex, roughnessMap: placeholderTex },
+    { map: placeholderTex, emissiveMap: placeholderTex, roughnessMap: placeholderTex },
+    { map: placeholderTex, emissiveMap: placeholderTex, roughnessMap: placeholderTex },
   ];
+  const storefronts: THREE.CanvasTexture[] = [];
+  const billboards: THREE.CanvasTexture[] = [];
 
   // 7–11 & 15. Reuse shared vehicle textures when provided (lazy world initialization)
   const vehicleTex = sharedVehicleTextures ?? createVehicleTextures(aniso);
@@ -746,7 +786,7 @@ export function createProceduralTextures(
   const smokePuffMap = new THREE.CanvasTexture(smC);
   smokePuffMap.colorSpace = THREE.SRGBColorSpace;
 
-  // 16. Subtle neutral streetlamp asphalt falloff pool (replaces artificial blue neon discs)
+  // 16. Subtle neutral streetlamp asphalt falloff pool
   const [lpC, lpCtx] = makeCanvas(128, 128);
   const lpG = lpCtx.createRadialGradient(64, 64, 4, 64, 64, 62);
   lpG.addColorStop(0, 'rgba(255, 255, 255, 0.34)');
@@ -757,42 +797,6 @@ export function createProceduralTextures(
   const lampPoolMap = new THREE.CanvasTexture(lpC);
   lampPoolMap.colorSpace = THREE.SRGBColorSpace;
 
-  // 17. Realistic amber highway corner directional chevron sign
-  const [chC, chCtx] = makeCanvas(128, 64);
-  chCtx.fillStyle = '#18181b';
-  chCtx.fillRect(0, 0, 128, 64);
-  chCtx.strokeStyle = '#f59e0b';
-  chCtx.lineWidth = 10;
-  chCtx.lineCap = 'round';
-  chCtx.lineJoin = 'round';
-  chCtx.beginPath();
-  chCtx.moveTo(36, 12);
-  chCtx.lineTo(80, 32);
-  chCtx.lineTo(36, 52);
-  chCtx.stroke();
-  const chevronMap = new THREE.CanvasTexture(chC);
-  chevronMap.colorSpace = THREE.SRGBColorSpace;
-  chevronMap.anisotropy = aniso;
-
-  // 18. Textured urban grass turf for roadside verges and commercial landscaping
-  const [gsC, gsCtx] = makeCanvas(256, 256);
-  gsCtx.fillStyle = '#142417';
-  gsCtx.fillRect(0, 0, 256, 256);
-  for (let i = 0; i < 6500; i++) {
-    const gx = rand() * 256;
-    const gy = rand() * 256;
-    const shade = 18 + Math.floor(rand() * 26);
-    gsCtx.fillStyle = `rgb(${Math.floor(shade * 0.72)}, ${shade + 12}, ${Math.floor(shade * 0.65)})`;
-    gsCtx.fillRect(gx, gy, 2, 3);
-  }
-  const grassMap = new THREE.CanvasTexture(gsC);
-  grassMap.wrapS = THREE.RepeatWrapping;
-  grassMap.wrapT = THREE.RepeatWrapping;
-  grassMap.repeat.set(4, 4);
-  grassMap.colorSpace = THREE.SRGBColorSpace;
-  grassMap.anisotropy = aniso;
-
-  // 19. Diverse New York commercial storefronts (12 distinct establishments)
   const makeStorefront = (
     name: string,
     accentHex: string,
@@ -804,17 +808,11 @@ export function createProceduralTextures(
     const [sc, sCtx] = makeCanvas(512, 256);
     sCtx.fillStyle = facadeHex;
     sCtx.fillRect(0, 0, 512, 256);
-
-    // Architectural masonry / limestone / brushed cladding courses
     sCtx.fillStyle = 'rgba(0,0,0,0.22)';
     for (let y = 0; y < 256; y += 24) sCtx.fillRect(0, y, 512, 2);
     for (let x = 0; x < 512; x += 64) sCtx.fillRect(x, 0, 2, 256);
-
-    // Upper cornice trim
     sCtx.fillStyle = 'rgba(255,255,255,0.08)';
     sCtx.fillRect(0, 0, 512, 10);
-
-    // Illuminated signboard fascia (controlled luminance, crisp lettering)
     sCtx.fillStyle = signBgHex;
     sCtx.fillRect(20, 20, 472, 60);
     sCtx.fillStyle = accentHex;
@@ -832,7 +830,6 @@ export function createProceduralTextures(
       sCtx.fillText(subtitle, 256, 65);
     }
 
-    // Large recessed display windows + center entrance glass doors
     const winX = [28, 178, 344];
     const winW = [132, 148, 140];
     winX.forEach((wx, idx) => {
@@ -842,27 +839,20 @@ export function createProceduralTextures(
       wg.addColorStop(1, 'rgba(24, 24, 28, 0.90)');
       sCtx.fillStyle = wg;
       sCtx.fillRect(wx, 98, winW[idx], 138);
-
-      // Window framing mullions & recessed bevel
       sCtx.strokeStyle = '#181e29';
       sCtx.lineWidth = 7;
       sCtx.strokeRect(wx, 98, winW[idx], 138);
-
-      // Overhead interior pendant / shelf silhouettes for depth
       if (idx === 1) {
-        // Double glass entrance doors with metallic push bars
         sCtx.fillStyle = '#141a24';
         sCtx.fillRect(wx + winW[idx] * 0.5 - 3, 98, 6, 138);
         sCtx.fillStyle = 'rgba(226, 232, 240, 0.65)';
         sCtx.fillRect(wx + 24, 176, 42, 4);
         sCtx.fillRect(wx + winW[idx] - 66, 176, 42, 4);
-        // Illuminated "OPEN" badge beside door
         sCtx.fillStyle = accentHex;
         sCtx.globalAlpha = 0.72;
         sCtx.fillRect(wx + 12, 114, 26, 12);
         sCtx.globalAlpha = 1;
       } else {
-        // Display mannequin / dining table / retail shelving silhouettes
         sCtx.fillStyle = 'rgba(15, 18, 26, 0.55)';
         sCtx.fillRect(wx + 12, 168, winW[idx] - 24, 12);
         sCtx.fillRect(wx + 12, 196, winW[idx] - 24, 24);
@@ -877,28 +867,13 @@ export function createProceduralTextures(
     return tex;
   };
 
-  const storefronts = [
-    makeStorefront('ROAST & CO', '#f59e0b', 'rgba(255, 212, 148, 0.90)', '#2c221f', '#1a1412', 'COFFEE · BAKERY'),
-    makeStorefront('BISTRO 48', '#fb7185', 'rgba(255, 198, 142, 0.88)', '#2a1f22', '#1c1216', 'DINING · BAR'),
-    makeStorefront('24H MART', '#22c55e', 'rgba(232, 245, 233, 0.86)', '#1f262e', '#0d1b14', 'OPEN ALL NIGHT'),
-    makeStorefront('FRESH MARKET', '#10b981', 'rgba(244, 248, 224, 0.84)', '#22282d', '#10201a', 'GROCERY · PRODUCE'),
-    makeStorefront('ATELIER NYC', '#e2e8f0', 'rgba(245, 242, 235, 0.90)', '#1c1f26', '#0e1116', 'APPAREL · DESIGN'),
-    makeStorefront('METRO BURGER', '#ef4444', 'rgba(255, 218, 152, 0.92)', '#2a1d1d', '#241010', 'FAST FOOD · 24H'),
-    makeStorefront('GRAND HOTEL', '#fbbf24', 'rgba(255, 224, 166, 0.88)', '#25262e', '#17181f', 'LOBBY · LOUNGE'),
-    makeStorefront('RAMEN HOUSE', '#f97316', 'rgba(255, 190, 118, 0.90)', '#251c19', '#1e1310', 'NOODLES · LATE NIGHT'),
-    makeStorefront('MIDTOWN PLAZA', '#38bdf8', 'rgba(220, 236, 250, 0.86)', '#1e2634', '#0f1a29', 'SHOPPING · SERVICES'),
-    makeStorefront('PHARMACY & DELI', '#06b6d4', 'rgba(228, 246, 252, 0.85)', '#202630', '#0d1d24', 'HEALTH · ESSENTIALS'),
-    makeStorefront('BROADWAY BANK', '#60a5fa', 'rgba(224, 235, 250, 0.82)', '#232833', '#101829', 'COMMERCIAL OFFICES'),
-    makeStorefront('CORNER DINER', '#eab308', 'rgba(255, 222, 160, 0.90)', '#2b2420', '#1d1612', 'BREAKFAST · 24 HOURS'),
-  ];
-
-  return {
+  const textures: ProceduralTextureSet = {
     roadMap,
     roadRoughnessMap,
     roadNormalMap,
     barrierMap,
     sidewalkMap,
-    grassMap,
+    grassMap: placeholderTex,
     groundMap,
     buildings,
     storefronts,
@@ -914,14 +889,14 @@ export function createProceduralTextures(
     smokePuffMap,
     flameStreakMap,
     lampPoolMap,
-    chevronMap,
+    chevronMap: placeholderTex,
     dispose: () => {
       roadMap.dispose();
       roadRoughnessMap.dispose();
       roadNormalMap.dispose();
       barrierMap.dispose();
       sidewalkMap.dispose();
-      grassMap.dispose();
+      textures.grassMap.dispose();
       groundMap.dispose();
       buildings.forEach((b) => {
         b.map.dispose();
@@ -938,7 +913,96 @@ export function createProceduralTextures(
       hazardMap.dispose();
       smokePuffMap.dispose();
       lampPoolMap.dispose();
-      chevronMap.dispose();
+      textures.chevronMap.dispose();
+      placeholderTex.dispose();
     },
   };
+
+  const buildBatch = (batchIndex: number): void => {
+    if (batchIndex === 0) {
+      // Skyscraper facade textures 0 & 1
+      buildings[0] = buildBuildingTextureSet(0, aniso);
+      buildings[1] = buildBuildingTextureSet(1, aniso);
+    } else if (batchIndex === 1) {
+      // Skyscraper 2 + Chevron + Fast ImageData Grass Turf
+      buildings[2] = buildBuildingTextureSet(2, aniso);
+
+      const [chC, chCtx] = makeCanvas(128, 64);
+      chCtx.fillStyle = '#18181b';
+      chCtx.fillRect(0, 0, 128, 64);
+      chCtx.strokeStyle = '#f59e0b';
+      chCtx.lineWidth = 10;
+      chCtx.lineCap = 'round';
+      chCtx.lineJoin = 'round';
+      chCtx.beginPath();
+      chCtx.moveTo(36, 12);
+      chCtx.lineTo(80, 32);
+      chCtx.lineTo(36, 52);
+      chCtx.stroke();
+      const chevronMap = new THREE.CanvasTexture(chC);
+      chevronMap.colorSpace = THREE.SRGBColorSpace;
+      chevronMap.anisotropy = aniso;
+      textures.chevronMap = chevronMap;
+
+      const [gsC, gsCtx] = makeCanvas(256, 256);
+      paintSolidAndGrain(gsCtx, 256, 256, 20, 36, 23, 6500, 2, 3, rand, (r) => {
+        const shade = 18 + Math.floor(r * 26);
+        return [Math.floor(shade * 0.72), shade + 12, Math.floor(shade * 0.65)];
+      });
+      const grassMap = new THREE.CanvasTexture(gsC);
+      grassMap.wrapS = THREE.RepeatWrapping;
+      grassMap.wrapT = THREE.RepeatWrapping;
+      grassMap.repeat.set(4, 4);
+      grassMap.colorSpace = THREE.SRGBColorSpace;
+      grassMap.anisotropy = aniso;
+      textures.grassMap = grassMap;
+    } else if (batchIndex === 2) {
+      // Commercial LED Billboards (6)
+      billboards.push(
+        buildBillboardTexture('MIDTOWN LIVE', 'BROADWAY STAGE', '#1e1b4b', '#0f172a', '#f59e0b', aniso),
+        buildBillboardTexture('ROAST NYC', 'ESPRESSO BAR', '#2b1914', '#141112', '#fbbf24', aniso),
+        buildBillboardTexture('ATELIER 5TH', 'AUTUMN EDIT', '#14212e', '#0f172a', '#f8fafc', aniso),
+        buildBillboardTexture('METRO CINEMA', 'NOW PLAYING', '#2d1220', '#111420', '#fb7185', aniso),
+        buildBillboardTexture('PULSE AUDIO', 'STUDIO PRO', '#0c2334', '#0b1322', '#38bdf8', aniso),
+        buildBillboardTexture('SKYLINE HOTEL', 'MANHATTAN', '#172520', '#0f1722', '#34d399', aniso)
+      );
+    } else if (batchIndex === 3) {
+      // Commercial storefronts batch 1 (6)
+      storefronts.push(
+        makeStorefront('ROAST & CO', '#f59e0b', 'rgba(255, 212, 148, 0.90)', '#2c221f', '#1a1412', 'COFFEE · BAKERY'),
+        makeStorefront('BISTRO 48', '#fb7185', 'rgba(255, 198, 142, 0.88)', '#2a1f22', '#1c1216', 'DINING · BAR'),
+        makeStorefront('24H MART', '#22c55e', 'rgba(232, 245, 233, 0.86)', '#1f262e', '#0d1b14', 'OPEN ALL NIGHT'),
+        makeStorefront('FRESH MARKET', '#10b981', 'rgba(244, 248, 224, 0.84)', '#22282d', '#10201a', 'GROCERY · PRODUCE'),
+        makeStorefront('ATELIER NYC', '#e2e8f0', 'rgba(245, 242, 235, 0.90)', '#1c1f26', '#0e1116', 'APPAREL · DESIGN'),
+        makeStorefront('METRO BURGER', '#ef4444', 'rgba(255, 218, 152, 0.92)', '#2a1d1d', '#241010', 'FAST FOOD · 24H')
+      );
+    } else if (batchIndex === 4) {
+      // Commercial storefronts batch 2 (6)
+      storefronts.push(
+        makeStorefront('GRAND HOTEL', '#fbbf24', 'rgba(255, 224, 166, 0.88)', '#25262e', '#17181f', 'LOBBY · LOUNGE'),
+        makeStorefront('RAMEN HOUSE', '#f97316', 'rgba(255, 190, 118, 0.90)', '#251c19', '#1e1310', 'NOODLES · LATE NIGHT'),
+        makeStorefront('MIDTOWN PLAZA', '#38bdf8', 'rgba(220, 236, 250, 0.86)', '#1e2634', '#0f1a29', 'SHOPPING · SERVICES'),
+        makeStorefront('PHARMACY & DELI', '#06b6d4', 'rgba(228, 246, 252, 0.85)', '#202630', '#0d1d24', 'HEALTH · ESSENTIALS'),
+        makeStorefront('BROADWAY BANK', '#60a5fa', 'rgba(224, 235, 250, 0.82)', '#232833', '#101829', 'COMMERCIAL OFFICES'),
+        makeStorefront('CORNER DINER', '#eab308', 'rgba(255, 222, 160, 0.90)', '#2b2420', '#1d1612', 'BREAKFAST · 24 HOURS')
+      );
+    }
+  };
+
+  return {
+    textures,
+    totalDeferredBatches: 5,
+    buildBatch,
+  };
+}
+
+export function createProceduralTextures(
+  maxAnisotropy: number,
+  sharedVehicleTextures?: VehicleTextureSet
+): ProceduralTextureSet {
+  const staged = createStagedProceduralTextures(maxAnisotropy, sharedVehicleTextures);
+  for (let i = 0; i < staged.totalDeferredBatches; i++) {
+    staged.buildBatch(i);
+  }
+  return staged.textures;
 }

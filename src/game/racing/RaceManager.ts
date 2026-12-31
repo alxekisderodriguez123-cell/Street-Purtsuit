@@ -550,6 +550,7 @@ export class RaceManager {
       r.roadY = postInfo.roadY;
       r.roadSlope = postInfo.roadSlope;
       r.surface = postInfo.surface;
+      r.physics.state.y += (postInfo.roadY - r.physics.state.y) * Math.min(1, 18 * safeDt);
 
       const absKmh = Math.abs(r.physics.state.speedKmh);
       if (absKmh > r.topSpeedKmh) r.topSpeedKmh = absKmh;

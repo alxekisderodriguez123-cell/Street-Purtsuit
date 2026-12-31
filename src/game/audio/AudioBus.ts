@@ -34,6 +34,8 @@ export class AudioBus {
   private masterVolume = 0.78;
   private muted = false;
   private disposed = false;
+  private desiredRunning = false;
+  private resumeInFlight: Promise<void> | null = null;
 
   constructor() {
     const AudioCtx =
@@ -103,6 +105,14 @@ export class AudioBus {
     // Synthesize reusable looping noise buffers once per AudioContext
     this.whiteNoiseBuffer = createLoopingWhiteNoiseBuffer(this.ctx, 2.0);
     this.pinkNoiseBuffer = createLoopingPinkNoiseBuffer(this.ctx, 2.5);
+
+    this.ctx.onstatechange = () => {
+      if (this.disposed) return;
+      const st = this.ctx.state as string;
+      if (this.desiredRunning && !this.muted && (st === 'suspended' || st === 'interrupted')) {
+        void this.resume();
+      }
+    };
   }
 
   public get state(): AudioContextState {
@@ -145,17 +155,26 @@ export class AudioBus {
 
   public async resume(): Promise<void> {
     if (this.disposed) return;
-    if (this.ctx.state === 'suspended') {
+    this.desiredRunning = true;
+    if (this.ctx.state === 'running') return;
+    if (this.resumeInFlight) return this.resumeInFlight;
+    this.resumeInFlight = (async () => {
       try {
-        await this.ctx.resume();
+        if (!this.disposed && this.desiredRunning && this.ctx.state !== 'running') {
+          await this.ctx.resume();
+        }
       } catch {
-        // Ignore gesture-policy rejection; next user interaction will retry cleanly
+        // Ignore gesture-policy rejection; next user interaction retries cleanly
+      } finally {
+        this.resumeInFlight = null;
       }
-    }
+    })();
+    return this.resumeInFlight;
   }
 
   public async suspend(): Promise<void> {
     if (this.disposed) return;
+    this.desiredRunning = false;
     if (this.ctx.state === 'running') {
       try {
         await this.ctx.suspend();
@@ -168,6 +187,8 @@ export class AudioBus {
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.desiredRunning = false;
+    this.ctx.onstatechange = null;
     try {
       this.engineBus.disconnect();
       this.windBus.disconnect();
