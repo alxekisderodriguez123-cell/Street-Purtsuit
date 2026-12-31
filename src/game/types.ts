@@ -244,6 +244,21 @@ export interface TrackProgressInfo {
   finished: boolean;
 }
 
+export interface PerfDiagnostics {
+  readonly frameMs: number;
+  readonly maxFrameMs: number;
+  readonly fps: number;
+  readonly onePercentLowFps: number;
+  readonly physicsMs: number;
+  readonly physicsSubsteps: number;
+  readonly aiMs: number;
+  readonly drawCalls: number;
+  readonly triangles: number;
+  readonly geometries: number;
+  readonly activeEntities: number;
+  readonly gpuMs: number | null;
+}
+
 export interface HudSnapshot {
   speedKmh: number;
   speedMs: number;
@@ -276,6 +291,7 @@ export interface HudSnapshot {
   audioEnabled: boolean;
   audioMuted: boolean;
   engineAudioState: string;
+  perf?: PerfDiagnostics;
   activeControls: {
     left: boolean;
     right: boolean;

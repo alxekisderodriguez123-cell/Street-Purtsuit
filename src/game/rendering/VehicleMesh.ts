@@ -47,7 +47,11 @@ interface BodyStation {
  * Generates a smooth, continuously curved automotive bodywork shell by lofting
  * sculpted cross-sections along the Z axis (front nose -> waist tuck -> rear haunches -> Kammback).
  */
-function buildLoftedShellGeometry(stations: BodyStation[], uSteps = 22): THREE.BufferGeometry {
+function buildLoftedShellGeometry(
+  stations: BodyStation[],
+  uSteps = 22,
+  hoodSculpt = false
+): THREE.BufferGeometry {
   const positions: number[] = [];
   const uvs: number[] = [];
   const indices: number[] = [];
@@ -81,7 +85,23 @@ function buildLoftedShellGeometry(stations: BodyStation[], uSteps = 22): THREE.B
 
         // Slight dip between outer fender crests and center deck/hood valley
         const absSide = Math.abs(side);
-        const crestLift = Math.sin(absSide * Math.PI) * 0.032 * Math.pow(t, 0.8);
+        let crestLift = Math.sin(absSide * Math.PI) * 0.032 * Math.pow(t, 0.8);
+
+        // Apex GT-8 continuous hood aero sculpting: V-shaped central valley, raised fender shoulders, crisp prow
+        if (hoodSculpt && st.z < -0.94 && st.z > -2.32) {
+          const hoodZone = Math.sin(
+            THREE.MathUtils.clamp((st.z + 2.28) / 1.32, 0, 1) * Math.PI
+          );
+          const topWeight = Math.pow(t, 0.75);
+          // Raised outer fender shoulders framing the recessed extractor hood
+          const fenderRidge = Math.exp(-Math.pow((absSide - 0.68) / 0.22, 2)) * 0.038 * hoodZone;
+          // Recessed twin extractor channel valley inside hood
+          const ventValley = -Math.exp(-Math.pow((absSide - 0.34) / 0.16, 2)) * 0.026 * hoodZone;
+          // Subtle crisp center nose spine leading toward V-emblem
+          const centerSpine = Math.exp(-Math.pow(absSide / 0.11, 2)) * 0.016 * hoodZone;
+          crestLift += (fenderRidge + ventValley + centerSpine) * topWeight;
+        }
+
         const yMid = st.yShoulder * 0.58 + st.yBottom * 0.42;
         y = THREE.MathUtils.lerp(yMid, st.yCenterTop + crestLift, Math.pow(t, 0.82));
       }
@@ -744,13 +764,13 @@ export class VehicleMesh {
       return;
     }
 
-    // --- 2. Smooth Lofted Exotic Bodywork (16 sculpted cross-sections) ---
+    // --- 2. Smooth Lofted Exotic Bodywork (Apex GT-8 sculpted hood + raised fender crests) ---
     const stations: BodyStation[] = [
-      { z: -2.30, halfWidthLow: 0.72, halfWidthMid: 0.80, halfWidthTop: 0.62, yBottom: -0.17, yShoulder: 0.02, yCenterTop: 0.07 },
-      { z: -2.14, halfWidthLow: 0.86, halfWidthMid: 0.94, halfWidthTop: 0.78, yBottom: -0.19, yShoulder: 0.14, yCenterTop: 0.16 },
-      { z: -1.86, halfWidthLow: 0.94, halfWidthMid: 1.01, halfWidthTop: 0.88, yBottom: -0.20, yShoulder: 0.25, yCenterTop: 0.24 },
-      { z: -1.42, halfWidthLow: 0.97, halfWidthMid: 1.06, halfWidthTop: 0.92, yBottom: -0.20, yShoulder: 0.34, yCenterTop: 0.30 }, // Front wheel peak
-      { z: -1.04, halfWidthLow: 0.94, halfWidthMid: 1.02, halfWidthTop: 0.88, yBottom: -0.20, yShoulder: 0.36, yCenterTop: 0.36 },
+      { z: -2.30, halfWidthLow: 0.74, halfWidthMid: 0.81, halfWidthTop: 0.60, yBottom: -0.17, yShoulder: 0.015, yCenterTop: 0.055 },
+      { z: -2.14, halfWidthLow: 0.87, halfWidthMid: 0.94, halfWidthTop: 0.76, yBottom: -0.19, yShoulder: 0.135, yCenterTop: 0.132 },
+      { z: -1.86, halfWidthLow: 0.95, halfWidthMid: 1.02, halfWidthTop: 0.87, yBottom: -0.20, yShoulder: 0.25, yCenterTop: 0.225 },
+      { z: -1.42, halfWidthLow: 0.97, halfWidthMid: 1.06, halfWidthTop: 0.92, yBottom: -0.20, yShoulder: 0.345, yCenterTop: 0.295 }, // Front wheel peak
+      { z: -1.04, halfWidthLow: 0.94, halfWidthMid: 1.02, halfWidthTop: 0.88, yBottom: -0.20, yShoulder: 0.365, yCenterTop: 0.355 },
       { z: -0.68, halfWidthLow: 0.92, halfWidthMid: 0.98, halfWidthTop: 0.84, yBottom: -0.20, yShoulder: 0.37, yCenterTop: 0.38 },
       { z: -0.20, halfWidthLow: 0.90, halfWidthMid: 0.95, halfWidthTop: 0.81, yBottom: -0.20, yShoulder: 0.38, yCenterTop: 0.39 }, // Waist tuck
       { z: 0.28,  halfWidthLow: 0.92, halfWidthMid: 0.98, halfWidthTop: 0.84, yBottom: -0.20, yShoulder: 0.42, yCenterTop: 0.42 },
@@ -762,7 +782,7 @@ export class VehicleMesh {
       { z: 2.26,  halfWidthLow: 0.84, halfWidthMid: 0.94, halfWidthTop: 0.80, yBottom: -0.07, yShoulder: 0.45, yCenterTop: 0.44 }, // Kammback lip
     ];
 
-    const bodyGeo = buildLoftedShellGeometry(stations, 26);
+    const bodyGeo = buildLoftedShellGeometry(stations, 30, true);
     const bodyMesh = new THREE.Mesh(bodyGeo, bodyPaintMat);
     bodyMesh.castShadow = true;
     bodyMesh.receiveShadow = true;
@@ -869,20 +889,45 @@ export class VehicleMesh {
 
     const splitterGeo = buildBeveledAeroShape(
       [
-        [-0.98, 0.15],
-        [-0.82, -0.20],
-        [0.0, -0.26],
-        [0.82, -0.20],
-        [0.98, 0.15],
+        [-1.01, 0.22],
+        [-0.90, -0.18],
+        [-0.58, -0.28],
+        [0.0, -0.31],
+        [0.58, -0.28],
+        [0.90, -0.18],
+        [1.01, 0.22],
       ],
-      0.036,
-      0.008,
+      0.038,
+      0.010,
       0.008
     );
     splitterGeo.rotateX(Math.PI * 0.5);
     const splitter = new THREE.Mesh(splitterGeo, carbonMat);
-    splitter.position.set(0, -0.21, -2.18);
+    splitter.position.set(0, -0.205, -2.19);
+    splitter.castShadow = true;
     this.bodyGroup.add(splitter);
+
+    // Sculpted upturned carbon splitter corner endplates flanking the front bumper
+    const frontEndplateGeo = buildBeveledAeroShape(
+      [
+        [-0.18, -0.02],
+        [0.16, -0.02],
+        [0.11, 0.14],
+        [-0.08, 0.08],
+      ],
+      0.022,
+      0.005,
+      0.005
+    );
+    frontEndplateGeo.rotateY(Math.PI * 0.5);
+    [-1, 1].forEach((side) => {
+      const ep = new THREE.Mesh(frontEndplateGeo, carbonMat);
+      ep.position.set(side * 0.985, -0.155, -2.14);
+      ep.rotation.y = side * -0.14;
+      ep.rotation.z = side * -0.12;
+      this.bodyGroup.add(ep);
+    });
+    this.disposables.push(frontEndplateGeo);
 
     const skirtGeo = buildBeveledAeroShape(
       [
@@ -933,28 +978,208 @@ export class VehicleMesh {
       this.bodyGroup.add(cav, blade, handle, crease);
     });
 
-    // Front hood extractor ducts, lower center honeycomb grille mesh, chin strakes & nose V-emblem
-    const hoodDuctGeo = new THREE.BoxGeometry(0.32, 0.032, 0.44);
-    const frontMeshGeo = new THREE.BoxGeometry(1.74, 0.17, 0.14);
-    const chinStrakeGeo = new THREE.BoxGeometry(0.042, 0.16, 0.22);
-    const emblemGeo = new THREE.OctahedronGeometry(0.042, 0);
-    const hoodDuctL = new THREE.Mesh(hoodDuctGeo, hexMeshMat);
-    hoodDuctL.position.set(-0.34, 0.23, -1.62);
-    hoodDuctL.rotation.set(0.18, 0.16, 0);
-    const hoodDuctR = new THREE.Mesh(hoodDuctGeo, hexMeshMat);
-    hoodDuctR.position.set(0.34, 0.23, -1.62);
-    hoodDuctR.rotation.set(0.18, -0.16, 0);
-    const frontMesh = new THREE.Mesh(frontMeshGeo, hexMeshMat);
-    frontMesh.position.set(0, -0.09, -2.26);
+    // --- Sculpted Apex GT-8 Hood Air-Extraction Vents, Cowl Trim & Fender Louvers ---
+    // Seamless dark windshield cowl bridging hood into canopy glass base (z = -0.96)
+    const cowlGeo = buildBeveledAeroShape(
+      [
+        [-0.78, -0.09],
+        [0.78, -0.09],
+        [0.72, 0.08],
+        [-0.72, 0.08],
+      ],
+      0.028,
+      0.006,
+      0.006
+    );
+    cowlGeo.rotateX(Math.PI * 0.5);
+    const cowlTrim = new THREE.Mesh(cowlGeo, glossBlackMat);
+    cowlTrim.position.set(0, 0.365, -0.99);
+    cowlTrim.rotation.x = 0.22;
+    this.bodyGroup.add(cowlTrim);
+
+    // Subtle twin windshield wipers tucked cleanly on the cowl
+    const wiperGeo = new THREE.BoxGeometry(0.46, 0.012, 0.018);
+    const wiperL = new THREE.Mesh(wiperGeo, trimMat);
+    wiperL.position.set(-0.24, 0.39, -0.94);
+    wiperL.rotation.set(0.24, -0.18, 0.05);
+    const wiperR = new THREE.Mesh(wiperGeo, trimMat);
+    wiperR.position.set(0.26, 0.39, -0.94);
+    wiperR.rotation.set(0.24, -0.26, 0.05);
+    this.bodyGroup.add(wiperL, wiperR);
+
+    // Twin recessed trapezoidal carbon hood air-extraction ducts w/ inner slats
+    const hoodDuctOuterGeo = buildBeveledAeroShape(
+      [
+        [-0.14, -0.24],
+        [0.14, -0.24],
+        [0.21, 0.24],
+        [-0.11, 0.24],
+      ],
+      0.026,
+      0.007,
+      0.007
+    );
+    hoodDuctOuterGeo.rotateX(Math.PI * 0.5);
+    const hoodDuctCoreGeo = buildBeveledAeroShape(
+      [
+        [-0.105, -0.195],
+        [0.105, -0.195],
+        [0.165, 0.195],
+        [-0.08, 0.195],
+      ],
+      0.018,
+      0.003,
+      0.003
+    );
+    hoodDuctCoreGeo.rotateX(Math.PI * 0.5);
+    const hoodSlatGeo = new THREE.BoxGeometry(0.23, 0.014, 0.028);
+
+    // Sculpted central painted hood crease spine leading to nose prow
+    const hoodSpineGeo = new THREE.BoxGeometry(0.055, 0.016, 0.92);
+    const hoodSpine = new THREE.Mesh(hoodSpineGeo, bodyPaintMat);
+    hoodSpine.position.set(0, 0.246, -1.62);
+    hoodSpine.rotation.x = 0.22;
+    this.bodyGroup.add(hoodSpine);
+
+    [-1, 1].forEach((side) => {
+      const ventGrp = new THREE.Group();
+      ventGrp.position.set(side * 0.34, 0.258, -1.56);
+      ventGrp.rotation.set(0.225, side * -0.14, side * -0.05);
+      if (side < 0) ventGrp.scale.x = -1;
+
+      const surround = new THREE.Mesh(hoodDuctOuterGeo, carbonMat);
+      const cavity = new THREE.Mesh(hoodDuctCoreGeo, trimMat);
+      cavity.position.y = -0.004;
+      ventGrp.add(surround, cavity);
+
+      // 3 crisp angled extraction slats per vent
+      for (let s = 0; s < 3; s++) {
+        const slat = new THREE.Mesh(hoodSlatGeo, carbonMat);
+        slat.position.set(0.015, 0.009, -0.10 + s * 0.10);
+        slat.rotation.x = -0.28;
+        ventGrp.add(slat);
+      }
+      this.bodyGroup.add(ventGrp);
+
+      // Outer carbon fender aero louvers perched above front wheel arches (Apex GT-8 reference)
+      for (let l = 0; l < 3; l++) {
+        const fLouver = new THREE.Mesh(hoodSlatGeo, carbonMat);
+        fLouver.scale.set(0.62, 1.0, 0.9);
+        fLouver.position.set(side * 0.80, 0.328 + l * 0.006, -1.48 + l * 0.075);
+        fLouver.rotation.set(0.18, side * 0.14, side * 0.18);
+        this.bodyGroup.add(fLouver);
+      }
+    });
+
+    // --- Coherent Recessed Front Fascia, Central Trapezoidal Intake, Bridge Prow & Side Brake Ducts ---
+    // Deep recessed dark-carbon fascia backing box (eliminates flat pasted-box look)
+    const frontBackingGeo = new THREE.BoxGeometry(1.70, 0.22, 0.16);
+    const frontBacking = new THREE.Mesh(frontBackingGeo, trimMat);
+    frontBacking.position.set(0, -0.095, -2.205);
+    this.bodyGroup.add(frontBacking);
+
+    // Central trapezoidal recessed honeycomb radiator grille
+    const centerGrilleGeo = buildBeveledAeroShape(
+      [
+        [-0.46, -0.09],
+        [0.46, -0.09],
+        [0.37, 0.082],
+        [-0.37, 0.082],
+      ],
+      0.04,
+      0.006,
+      0.006
+    );
+    const centerGrille = new THREE.Mesh(centerGrilleGeo, hexMeshMat);
+    centerGrille.position.set(0, -0.095, -2.262);
+    this.bodyGroup.add(centerGrille);
+
+    // Subtle horizontal inner radiator support crossbar behind splitter prow
+    const grilleBarGeo = new THREE.BoxGeometry(0.84, 0.024, 0.055);
+    const grilleBar = new THREE.Mesh(grilleBarGeo, carbonMat);
+    grilleBar.position.set(0, -0.042, -2.285);
+    this.bodyGroup.add(grilleBar);
+
+    // Sculpted painted central nose prow lip arching seamlessly above the central trapezoidal intake
+    const noseBridgeGeo = buildBeveledAeroShape(
+      [
+        [-0.56, -0.022],
+        [0.56, -0.022],
+        [0.48, 0.036],
+        [-0.48, 0.036],
+      ],
+      0.09,
+      0.012,
+      0.010
+    );
+    const noseBridge = new THREE.Mesh(noseBridgeGeo, bodyPaintMat);
+    noseBridge.position.set(0, 0.008, -2.282);
+    noseBridge.rotation.x = 0.24;
+    this.bodyGroup.add(noseBridge);
+
+    // Crisp V-shaped dark metallic nose emblem mounted flush on the sloped orange prow
+    const emblemGeo = new THREE.OctahedronGeometry(0.038, 0);
     const emblem = new THREE.Mesh(emblemGeo, glossBlackMat);
-    emblem.scale.set(1.2, 0.32, 1.3);
-    emblem.position.set(0, 0.085, -2.275);
-    this.bodyGroup.add(hoodDuctL, hoodDuctR, frontMesh, emblem);
-    [-0.48, 0.48].forEach((cx) => {
-      const st = new THREE.Mesh(chinStrakeGeo, carbonMat);
-      st.position.set(cx, -0.10, -2.27);
-      st.rotation.z = cx > 0 ? -0.22 : 0.22;
-      this.bodyGroup.add(st);
+    emblem.scale.set(1.25, 0.28, 1.35);
+    emblem.position.set(0, 0.068, -2.282);
+    emblem.rotation.x = 0.36;
+    this.bodyGroup.add(emblem);
+
+    // Two angled carbon vertical intake divider struts framing the central trapezoid
+    const chinStrakeGeo = new THREE.BoxGeometry(0.044, 0.19, 0.19);
+    const sideIntakeFrameGeo = buildBeveledAeroShape(
+      [
+        [-0.24, -0.088],
+        [0.24, -0.088],
+        [0.20, 0.092],
+        [-0.14, 0.086],
+      ],
+      0.095,
+      0.010,
+      0.008
+    );
+    const sideIntakeMeshGeo = buildBeveledAeroShape(
+      [
+        [-0.195, -0.064],
+        [0.195, -0.064],
+        [0.16, 0.066],
+        [-0.11, 0.062],
+      ],
+      0.035,
+      0.004,
+      0.004
+    );
+    const sideVaneGeo = new THREE.BoxGeometry(0.32, 0.018, 0.08);
+
+    [-1, 1].forEach((side) => {
+      // Angled structural divider separating center intake from outer brake duct
+      const strut = new THREE.Mesh(chinStrakeGeo, carbonMat);
+      strut.position.set(side * 0.435, -0.095, -2.275);
+      strut.rotation.z = side * -0.28;
+      strut.rotation.y = side * -0.18;
+      this.bodyGroup.add(strut);
+
+      // Painted cheek pillar tying bumper nose smoothly into lower outer fender corner
+      const cheek = new THREE.Mesh(chinStrakeGeo, bodyPaintMat);
+      cheek.scale.set(1.15, 0.92, 0.85);
+      cheek.position.set(side * 0.495, -0.088, -2.265);
+      cheek.rotation.z = side * -0.34;
+      cheek.rotation.y = side * -0.24;
+      this.bodyGroup.add(cheek);
+
+      // Recessed triangular carbon side brake-cooling duct w/ inner honeycomb & aero vane
+      const ductGrp = new THREE.Group();
+      ductGrp.position.set(side * 0.72, -0.092, -2.22);
+      ductGrp.rotation.y = side * -0.29;
+      if (side < 0) ductGrp.scale.x = -1;
+
+      const frame = new THREE.Mesh(sideIntakeFrameGeo, carbonMat);
+      const meshBack = new THREE.Mesh(sideIntakeMeshGeo, hexMeshMat);
+      meshBack.position.set(0.0, 0.0, -0.018);
+      const vane = new THREE.Mesh(sideVaneGeo, carbonMat);
+      vane.position.set(0.01, -0.005, -0.035);
+      ductGrp.add(frame, meshBack, vane);
+      this.bodyGroup.add(ductGrp);
     });
 
     // Twin high central hexagonal exhaust bezels above SP-001 (Apex GT-8 sheet rear accuracy)
@@ -971,8 +1196,10 @@ export class VehicleMesh {
 
     this.disposables.push(
       underGeo, splitterGeo, skirtGeo, sideCavityGeo, sideBladeGeo,
-      doorHandleGeo, sideCreaseGeo, hoodDuctGeo, frontMeshGeo,
-      chinStrakeGeo, emblemGeo, hexExhaustGeo
+      doorHandleGeo, sideCreaseGeo, cowlGeo, wiperGeo, hoodDuctOuterGeo,
+      hoodDuctCoreGeo, hoodSlatGeo, hoodSpineGeo, frontBackingGeo,
+      centerGrilleGeo, grilleBarGeo, noseBridgeGeo, chinStrakeGeo,
+      sideIntakeFrameGeo, sideIntakeMeshGeo, sideVaneGeo, emblemGeo, hexExhaustGeo
     );
 
     // --- 5. Sculpted Side Mirrors on Aerodynamic Stalks ---
@@ -1209,8 +1436,9 @@ export class VehicleMesh {
 
     [-1, 1].forEach((side) => {
       const assembly = new THREE.Group();
-      assembly.position.set(side * 0.67, 0.135, -2.14);
-      assembly.rotation.set(-0.22, side * -0.26, side * 0.12);
+      // Properly seated flush along the sculpted fender/hood line (no burying into the nose shell)
+      assembly.position.set(side * 0.68, 0.158, -2.145);
+      assembly.rotation.set(-0.29, side * -0.32, side * 0.10);
       if (side < 0) assembly.scale.x = -1;
 
       const housing = new THREE.Mesh(headHousingGeo, trimMat);
@@ -1222,52 +1450,61 @@ export class VehicleMesh {
 
       // 3 individual white LED projector elements framed by dark optical bezel rings
       const ledCoords: Array<[number, number, number]> = [
-        [-0.08, -0.005, -0.055],
-        [0.015, 0.008, -0.052],
-        [0.105, 0.020, -0.048],
+        [-0.085, -0.004, -0.056],
+        [0.012, 0.008, -0.054],
+        [0.108, 0.020, -0.050],
       ];
       ledCoords.forEach(([lx, ly, lz]) => {
         const bezel = new THREE.Mesh(projectorBezelGeo, trimMat);
         bezel.position.set(lx, ly, lz - 0.002);
         const led = new THREE.Mesh(projectorLensGeo, headlightLedMat);
-        led.scale.set(1.12, 0.85, 0.72);
+        led.scale.set(1.14, 0.86, 0.72);
         led.position.set(lx, ly, lz);
         assembly.add(bezel, led);
       });
 
-      // Swept angular LED DRL blade hugging the lower contour
+      // Swept angular LED DRL blade hugging the lower contour inside the dark housing
       const drlCurve = new THREE.CatmullRomCurve3([
-        new THREE.Vector3(-0.20, -0.035, -0.068),
-        new THREE.Vector3(-0.02, -0.020, -0.072),
-        new THREE.Vector3(0.21, -0.002, -0.064),
+        new THREE.Vector3(-0.21, -0.036, -0.070),
+        new THREE.Vector3(-0.02, -0.022, -0.074),
+        new THREE.Vector3(0.215, 0.002, -0.066),
       ]);
-      const drlGeo = new THREE.TubeGeometry(drlCurve, 12, 0.008, 6, false);
+      const drlGeo = new THREE.TubeGeometry(drlCurve, 12, 0.0085, 6, false);
       const drl = new THREE.Mesh(drlGeo, headlightLedMat);
       assembly.add(drl);
       this.disposables.push(drlGeo);
 
       // Flush clearcoat transparent outer lens
       const lens = new THREE.Mesh(headLensGeo, headGlassLensMat);
-      lens.position.set(0, 0.002, -0.078);
+      lens.position.set(0, 0.002, -0.080);
       assembly.add(lens);
 
       this.bodyGroup.add(assembly);
 
-      // Iconic Apex GT-8 vertical boomerang Y-branch white LED DRL fangs under headlights
-      const fangCurve = new THREE.CatmullRomCurve3([
-        new THREE.Vector3(side * 0.84, 0.08, -2.14),
-        new THREE.Vector3(side * 0.81, -0.02, -2.23),
-        new THREE.Vector3(side * 0.65, -0.14, -2.28),
+      // Iconic Apex GT-8 Y-branch white LED DRL fangs framed cleanly inside the carbon intake surround
+      const upperFangCurve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(side * 0.56, 0.018, -2.268),
+        new THREE.Vector3(side * 0.75, 0.002, -2.248),
+        new THREE.Vector3(side * 0.89, 0.032, -2.172),
       ]);
-      const fangGeo = new THREE.TubeGeometry(fangCurve, 10, 0.014, 6, false);
-      const fang = new THREE.Mesh(fangGeo, headlightLedMat);
-      this.bodyGroup.add(fang);
-      const canardGeo = new THREE.BoxGeometry(0.12, 0.024, 0.26);
+      const lowerFangCurve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(side * 0.85, 0.014, -2.192),
+        new THREE.Vector3(side * 0.78, -0.068, -2.242),
+        new THREE.Vector3(side * 0.61, -0.155, -2.275),
+      ]);
+      const upperFangGeo = new THREE.TubeGeometry(upperFangCurve, 10, 0.012, 6, false);
+      const lowerFangGeo = new THREE.TubeGeometry(lowerFangCurve, 10, 0.012, 6, false);
+      const upperFang = new THREE.Mesh(upperFangGeo, headlightLedMat);
+      const lowerFang = new THREE.Mesh(lowerFangGeo, headlightLedMat);
+      this.bodyGroup.add(upperFang, lowerFang);
+
+      // Sculpted carbon outer chin flick / dive plane wrapping into splitter endplate
+      const canardGeo = new THREE.BoxGeometry(0.095, 0.022, 0.24);
       const canard = new THREE.Mesh(canardGeo, carbonMat);
-      canard.position.set(side * 0.92, -0.11, -2.18);
-      canard.rotation.z = side * -0.18;
+      canard.position.set(side * 0.945, -0.075, -2.155);
+      canard.rotation.set(0.14, side * -0.18, side * -0.22);
       this.bodyGroup.add(canard);
-      this.disposables.push(fangGeo, canardGeo);
+      this.disposables.push(upperFangGeo, lowerFangGeo, canardGeo);
     });
 
     // Real forward-facing warm yellow halogen (~3200K) SpotLight headlight beams

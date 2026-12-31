@@ -1,5 +1,6 @@
-import type React from 'react';
 import { ChevronLeft, ChevronRight, ChevronsUp, Disc, Hand, Sun, SunDim } from 'lucide-react';
+import type React from 'react';
+import { memo } from 'react';
 import type { TouchAction } from '../game/input/InputManager';
 
 interface TouchControlsProps {
@@ -16,14 +17,14 @@ interface TouchControlsProps {
 }
 
 /**
- * Landscape multitouch control layout inspired by the mobile racing reference:
+ * Landscape multitouch control layout with lighter translucent Liquid Glass surfaces:
  * - Bottom-left: circular Left / Right steering buttons
- * - Bottom-right: compact Low/High beam toggle above Brake/Reverse, Handbrake, and Throttle pedal
+ * - Bottom-right: compact Low/High beam toggle above Handbrake, Brake/Reverse, and Throttle pedal
  *
- * Uses Pointer Events with setPointerCapture so multiple fingers can steer,
- * accelerate, brake, and pull the handbrake simultaneously without browser gestures.
+ * Preserves full multitouch hit areas and pointer capture for simultaneous inputs.
+ * Memoized with shallow activeControls comparison to avoid re-renders on unrelated HUD ticks.
  */
-export function TouchControls({
+function TouchControlsBase({
   activeControls,
   headlightMode,
   onToggleHeadlights,
@@ -57,10 +58,10 @@ export function TouchControls({
   });
 
   const steerClass = (active: boolean) =>
-    `pointer-events-auto flex h-16 w-16 sm:h-[72px] sm:w-[72px] items-center justify-center rounded-full border-2 transition-transform duration-75 ${
+    `liquid-glass-control pointer-events-auto flex h-16 w-16 sm:h-[72px] sm:w-[72px] items-center justify-center rounded-full transition-transform duration-75 ${
       active
-        ? 'scale-95 border-sky-400 bg-sky-500/35 text-white'
-        : 'border-white/35 bg-[#0b101b]/58 text-white/90 hover:bg-[#0b101b]/75'
+        ? 'scale-95 !border-sky-300/80 !bg-sky-500/35 text-white'
+        : 'text-white/90 hover:!border-white/40'
     }`;
 
   const highBeamOn = headlightMode === 'high';
@@ -75,7 +76,7 @@ export function TouchControls({
           className={steerClass(activeControls.left)}
           {...bindPointer('left')}
         >
-          <ChevronLeft className="h-9 w-9 sm:h-10 sm:w-10" strokeWidth={2.5} />
+          <ChevronLeft className="h-9 w-9 sm:h-10 sm:w-10" strokeWidth={2.3} />
         </button>
         <button
           type="button"
@@ -83,7 +84,7 @@ export function TouchControls({
           className={steerClass(activeControls.right)}
           {...bindPointer('right')}
         >
-          <ChevronRight className="h-9 w-9 sm:h-10 sm:w-10" strokeWidth={2.5} />
+          <ChevronRight className="h-9 w-9 sm:h-10 sm:w-10" strokeWidth={2.3} />
         </button>
       </div>
 
@@ -99,34 +100,34 @@ export function TouchControls({
             onToggleHeadlights();
           }}
           onContextMenu={(e) => e.preventDefault()}
-          className={`pointer-events-auto mr-2 flex h-11 w-11 sm:h-12 sm:w-12 flex-col items-center justify-center gap-0.5 rounded-full border-2 transition-colors duration-100 ${
+          className={`liquid-glass-control pointer-events-auto mr-1.5 flex h-11 w-11 sm:h-12 sm:w-12 flex-col items-center justify-center gap-0.5 rounded-full transition-colors duration-100 ${
             highBeamOn
-              ? 'border-sky-400 bg-sky-500/38 text-sky-100'
-              : 'border-white/30 bg-[#0b101b]/58 text-slate-200 hover:bg-[#0b101b]/75'
+              ? '!border-amber-300/80 !bg-amber-400/28 text-amber-100'
+              : 'text-slate-100/90 hover:!border-white/40'
           }`}
         >
           {highBeamOn ? (
-            <Sun className="h-4 w-4 sm:h-[18px] sm:w-[18px]" strokeWidth={2.2} />
+            <Sun className="h-4 w-4 sm:h-[18px] sm:w-[18px]" strokeWidth={2.1} />
           ) : (
-            <SunDim className="h-4 w-4 sm:h-[18px] sm:w-[18px]" strokeWidth={2.2} />
+            <SunDim className="h-4 w-4 sm:h-[18px] sm:w-[18px]" strokeWidth={2.1} />
           )}
           <span className="hud-display text-[8px] font-bold leading-none tracking-wider">
             {highBeamOn ? 'ALTA' : 'BAJA'}
           </span>
         </button>
 
-        <div className="flex items-end gap-3 sm:gap-3.5">
+        <div className="flex items-end gap-2.5 sm:gap-3.5">
           <button
             type="button"
             aria-label="Freno de mano"
-            className={`pointer-events-auto flex h-13 w-13 sm:h-14 sm:w-14 flex-col items-center justify-center gap-0.5 rounded-full border-2 transition-transform duration-75 ${
+            className={`liquid-glass-control pointer-events-auto flex h-13 w-13 sm:h-14 sm:w-14 flex-col items-center justify-center gap-0.5 rounded-full transition-transform duration-75 ${
               activeControls.handbrake
-                ? 'scale-95 border-amber-400 bg-amber-500/40 text-amber-100'
-                : 'border-white/30 bg-[#0b101b]/58 text-slate-200 hover:bg-[#0b101b]/75'
+                ? 'scale-95 !border-amber-300/85 !bg-amber-500/38 text-amber-100'
+                : 'text-slate-100/90 hover:!border-white/40'
             }`}
             {...bindPointer('handbrake')}
           >
-            <Hand className="h-5 w-5" />
+            <Hand className="h-5 w-5" strokeWidth={2} />
             <span className="hud-display text-[9px] font-bold leading-none tracking-wider">
               MANO
             </span>
@@ -135,14 +136,14 @@ export function TouchControls({
           <button
             type="button"
             aria-label="Freno y reversa"
-            className={`pointer-events-auto flex h-16 w-16 sm:h-[72px] sm:w-[72px] flex-col items-center justify-center gap-0.5 rounded-full border-2 transition-transform duration-75 ${
+            className={`liquid-glass-control pointer-events-auto flex h-16 w-16 sm:h-[72px] sm:w-[72px] flex-col items-center justify-center gap-0.5 rounded-full transition-transform duration-75 ${
               activeControls.brake
-                ? 'scale-95 border-red-400 bg-red-500/40 text-white'
-                : 'border-white/35 bg-[#0b101b]/58 text-white/90 hover:bg-[#0b101b]/75'
+                ? 'scale-95 !border-rose-300/85 !bg-rose-500/38 text-white'
+                : 'text-white/90 hover:!border-white/40'
             }`}
             {...bindPointer('brake')}
           >
-            <Disc className="h-7 w-7" strokeWidth={2} />
+            <Disc className="h-7 w-7" strokeWidth={1.9} />
             <span className="hud-display text-[9px] font-bold leading-none tracking-wider">
               FRENO
             </span>
@@ -151,14 +152,14 @@ export function TouchControls({
           <button
             type="button"
             aria-label="Acelerar"
-            className={`pointer-events-auto flex h-24 w-16 sm:h-28 sm:w-[72px] flex-col items-center justify-center gap-1 rounded-2xl border-2 transition-transform duration-75 ${
+            className={`liquid-glass-control pointer-events-auto flex h-24 w-16 sm:h-28 sm:w-[72px] flex-col items-center justify-center gap-1 rounded-2xl transition-transform duration-75 ${
               activeControls.throttle
-                ? 'scale-95 border-sky-400 bg-sky-500/38 text-white'
-                : 'border-white/35 bg-[#0b101b]/58 text-white/90 hover:bg-[#0b101b]/75'
+                ? 'scale-95 !border-orange-300/85 !bg-orange-500/35 text-white'
+                : 'text-white/90 hover:!border-white/40'
             }`}
             {...bindPointer('throttle')}
           >
-            <ChevronsUp className="h-9 w-9 sm:h-10 sm:w-10" strokeWidth={2.5} />
+            <ChevronsUp className="h-9 w-9 sm:h-10 sm:w-10" strokeWidth={2.3} />
             <span className="hud-display text-[10px] font-bold leading-none tracking-wider">
               GAS
             </span>
@@ -168,3 +169,16 @@ export function TouchControls({
     </div>
   );
 }
+
+export const TouchControls = memo(TouchControlsBase, (prev, next) => {
+  return (
+    prev.headlightMode === next.headlightMode &&
+    prev.onToggleHeadlights === next.onToggleHeadlights &&
+    prev.onAction === next.onAction &&
+    prev.activeControls.left === next.activeControls.left &&
+    prev.activeControls.right === next.activeControls.right &&
+    prev.activeControls.throttle === next.activeControls.throttle &&
+    prev.activeControls.brake === next.activeControls.brake &&
+    prev.activeControls.handbrake === next.activeControls.handbrake
+  );
+});

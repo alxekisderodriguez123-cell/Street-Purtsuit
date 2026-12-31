@@ -184,6 +184,10 @@ export default function App() {
     }
   }, []);
 
+  const handleReturnToMenu = useCallback(() => {
+    handleChangeMode('menu');
+  }, [handleChangeMode]);
+
   const handleStartRace = useCallback(() => {
     engineRef.current?.startRace();
     setScreenMode('race');
@@ -214,7 +218,10 @@ export default function App() {
   }, []);
 
   return (
-    <div className="relative h-full w-full overflow-hidden bg-[#0b0f17] touch-none select-none">
+    <div
+      data-glass={hud.isSoftwareGl || hud.graphicsQuality === 'low' ? 'lite' : 'full'}
+      className="relative h-full w-full overflow-hidden bg-[#0b0f17] touch-none select-none"
+    >
       {/* Isolated WebGL viewport container */}
       <div
         ref={canvasMountRef}
@@ -268,7 +275,7 @@ export default function App() {
             onToggleTelemetry={toggleTelemetry}
             onReset={handleReset}
             onRecover={handleRecover}
-            onReturnToMenu={() => handleChangeMode('menu')}
+            onReturnToMenu={handleReturnToMenu}
             onToggleAudio={handleToggleAudio}
             onCycleQuality={handleCycleQuality}
           />

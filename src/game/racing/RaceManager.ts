@@ -8,6 +8,7 @@ import type {
   RaceHudState,
   RacePhase,
   RaceStandingEntry,
+  SurfaceProperties,
   VehicleInput,
 } from '../types';
 import { getVehicleSpec, PLAYER_EXOTIC_SPEC, type VehicleSpec } from '../vehicles/VehicleCatalog';
@@ -28,6 +29,7 @@ export interface RacerEntity {
   lateralOffset: number;
   roadY: number;
   roadSlope: number;
+  surface: SurfaceProperties;
   position: number;
   finished: boolean;
   finishTimeSec: number | null;
@@ -65,9 +67,21 @@ export class RaceManager {
   private readonly obstaclePool: ObstacleSnapshot[] = [];
   private readonly staticObstacleSnapshots: ObstacleSnapshot[] = [];
   private readonly occupiedPositions: Array<{ x: number; z: number }> = [];
+  private readonly occupiedPool: Array<{ x: number; z: number }> = [];
   private readonly allCombatBodies: CombatVehicleBody[] = [];
+  private readonly combatBodyPool: Array<{
+    id: string;
+    spec: CombatVehicleBody['spec'];
+    physics: VehiclePhysics;
+    isHeavyUnit: boolean;
+  }> = [];
   private readonly cpuOverturnTimers = new Map<string, number>();
+  private readonly standingsOrder: RacerEntity[] = [];
   private standingsCache: RaceStandingEntry[] = [];
+  private readonly minimapBlipsCache: MiniMapBlip[] = [];
+  private obstacleRefreshTimer = 0;
+  private standingsRefreshTimer = 0;
+  public lastAiMs = 0;
 
   constructor(track: TrackLayout, initialConfig?: RaceConfig) {
     this.track = track;
@@ -165,6 +179,9 @@ export class RaceManager {
     this.countdownLocked = true;
     this.raceStartedOnce = false;
     this.cpuOverturnTimers.clear();
+    this.obstacleRefreshTimer = 0;
+    this.standingsRefreshTimer = 0;
+    this.lastAiMs = 0;
 
     const total = 1 + config.opponents.length;
     const playerSpec = getVehicleSpec(config.playerVehicleId) ?? PLAYER_EXOTIC_SPEC;
@@ -204,6 +221,7 @@ export class RaceManager {
       lateralOffset: pInfo.lateralOffset,
       roadY: pInfo.roadY,
       roadSlope: pInfo.roadSlope,
+      surface: pInfo.surface,
       position: playerSlot + 1,
       finished: false,
       finishTimeSec: null,
@@ -233,6 +251,7 @@ export class RaceManager {
         lateralOffset: info.lateralOffset,
         roadY: info.roadY,
         roadSlope: info.roadSlope,
+        surface: info.surface,
         position: idx + 1,
         finished: false,
         finishTimeSec: null,
@@ -242,16 +261,53 @@ export class RaceManager {
 
     // Reset police pursuit (dormant until GO!) and seed two-way traffic further ahead down the avenue
     this.pursuit.reset(config.difficulty);
-    this.occupiedPositions.length = 0;
+    let occWrite = 0;
     for (let i = 0; i < this.racers.length; i++) {
-      this.occupiedPositions.push({
-        x: this.racers[i].physics.state.x,
-        z: this.racers[i].physics.state.z,
-      });
+      occWrite = this.pushOccupied(occWrite, this.racers[i].physics.state.x, this.racers[i].physics.state.z);
     }
+    this.occupiedPositions.length = occWrite;
     this.traffic.seedInitial(this.player.distanceAlong, this.occupiedPositions);
 
+    this.standingsOrder.length = 0;
+    this.standingsCache.length = 0;
+    for (let i = 0; i < this.racers.length; i++) {
+      this.standingsOrder.push(this.racers[i]);
+    }
     this.recomputeStandings();
+  }
+
+  private pushOccupied(writeIdx: number, x: number, z: number): number {
+    let slot = this.occupiedPool[writeIdx];
+    if (!slot) {
+      slot = { x, z };
+      this.occupiedPool.push(slot);
+    } else {
+      slot.x = x;
+      slot.z = z;
+    }
+    this.occupiedPositions[writeIdx] = slot;
+    return writeIdx + 1;
+  }
+
+  private pushCombatBody(
+    writeIdx: number,
+    id: string,
+    spec: CombatVehicleBody['spec'],
+    physics: VehiclePhysics,
+    isHeavyUnit: boolean
+  ): number {
+    let slot = this.combatBodyPool[writeIdx];
+    if (!slot) {
+      slot = { id, spec, physics, isHeavyUnit };
+      this.combatBodyPool.push(slot);
+    } else {
+      slot.id = id;
+      slot.spec = spec;
+      slot.physics = physics;
+      slot.isHeavyUnit = isHeavyUnit;
+    }
+    this.allCombatBodies[writeIdx] = slot;
+    return writeIdx + 1;
   }
 
   public startCountdown(): void {
@@ -303,94 +359,106 @@ export class RaceManager {
       this.elapsedRaceSec += safeDt;
     }
 
-    // 1. Build shared pooled obstacle snapshots (rivals + police + two-way traffic + static road obstacles)
-    let obWrite = 0;
-    this.occupiedPositions.length = 0;
-    for (let i = 0; i < this.racers.length; i++) {
-      const r = this.racers[i];
-      const rs = r.physics.state;
-      obWrite = this.pushObstacleSnapshot(
-        obWrite,
-        r.id,
-        rs.x,
-        rs.z,
-        rs.vx,
-        rs.vz,
-        r.distanceAlong,
-        r.lateralOffset,
-        rs.speed,
-        r.spec.collision.halfWidthM,
-        r.spec.collision.halfLengthM,
-        'racer',
-        false
-      );
-      this.occupiedPositions.push({ x: rs.x, z: rs.z });
-    }
-    for (let i = 0; i < this.pursuit.units.length; i++) {
-      const u = this.pursuit.units[i];
-      const us = u.physics.state;
-      obWrite = this.pushObstacleSnapshot(
-        obWrite,
-        u.id,
-        us.x,
-        us.z,
-        us.vx,
-        us.vz,
-        u.distanceAlong,
-        u.lateralOffset,
-        us.speed,
-        u.spec.collision.halfWidthM,
-        u.spec.collision.halfLengthM,
-        'police',
-        false
-      );
-      if (!u.wrecked) {
-        this.occupiedPositions.push({ x: us.x, z: us.z });
+    // 1. Rebuild shared pooled obstacle snapshots at ~40 Hz (or when empty) — saves CPU across 120 Hz substeps
+    this.obstacleRefreshTimer -= safeDt;
+    if (this.obstacleRefreshTimer <= 0 || this.obstacleSnapshots.length === 0) {
+      this.obstacleRefreshTimer = 0.025;
+      const playerDist = this.player.distanceAlong;
+      let obWrite = 0;
+      let occWrite = 0;
+      for (let i = 0; i < this.racers.length; i++) {
+        const r = this.racers[i];
+        const rs = r.physics.state;
+        obWrite = this.pushObstacleSnapshot(
+          obWrite,
+          r.id,
+          rs.x,
+          rs.z,
+          rs.vx,
+          rs.vz,
+          r.distanceAlong,
+          r.lateralOffset,
+          rs.speed,
+          r.spec.collision.halfWidthM,
+          r.spec.collision.halfLengthM,
+          'racer',
+          false
+        );
+        occWrite = this.pushOccupied(occWrite, rs.x, rs.z);
       }
+      for (let i = 0; i < this.pursuit.units.length; i++) {
+        const u = this.pursuit.units[i];
+        const us = u.physics.state;
+        obWrite = this.pushObstacleSnapshot(
+          obWrite,
+          u.id,
+          us.x,
+          us.z,
+          us.vx,
+          us.vz,
+          u.distanceAlong,
+          u.lateralOffset,
+          us.speed,
+          u.spec.collision.halfWidthM,
+          u.spec.collision.halfLengthM,
+          'police',
+          false
+        );
+        if (!u.wrecked) {
+          occWrite = this.pushOccupied(occWrite, us.x, us.z);
+        }
+      }
+      for (let i = 0; i < this.traffic.units.length; i++) {
+        const t = this.traffic.units[i];
+        const ts = t.physics.state;
+        obWrite = this.pushObstacleSnapshot(
+          obWrite,
+          t.id,
+          ts.x,
+          ts.z,
+          ts.vx,
+          ts.vz,
+          t.distanceAlong,
+          t.lateralOffset,
+          ts.speed,
+          t.combatSpec.collision.halfWidthM,
+          t.combatSpec.collision.halfLengthM,
+          'traffic',
+          t.direction === -1
+        );
+      }
+      for (let i = 0; i < this.staticObstacleSnapshots.length; i++) {
+        const so = this.staticObstacleSnapshots[i];
+        const rel = so.distanceAlong - playerDist;
+        if (rel < -120 || rel > 280) continue;
+        obWrite = this.pushObstacleSnapshot(
+          obWrite,
+          so.id,
+          so.x,
+          so.z,
+          0,
+          0,
+          so.distanceAlong,
+          so.lateralOffset,
+          0,
+          so.halfWidth,
+          so.halfLength,
+          'obstacle',
+          false
+        );
+      }
+      this.obstacleSnapshots.length = obWrite;
+      this.occupiedPositions.length = occWrite;
     }
-    for (let i = 0; i < this.traffic.units.length; i++) {
-      const t = this.traffic.units[i];
-      const ts = t.physics.state;
-      obWrite = this.pushObstacleSnapshot(
-        obWrite,
-        t.id,
-        ts.x,
-        ts.z,
-        ts.vx,
-        ts.vz,
-        t.distanceAlong,
-        t.lateralOffset,
-        ts.speed,
-        t.combatSpec.collision.halfWidthM,
-        t.combatSpec.collision.halfLengthM,
-        'traffic',
-        t.direction === -1
-      );
-    }
-    for (let i = 0; i < this.staticObstacleSnapshots.length; i++) {
-      const so = this.staticObstacleSnapshots[i];
-      obWrite = this.pushObstacleSnapshot(
-        obWrite,
-        so.id,
-        so.x,
-        so.z,
-        0,
-        0,
-        so.distanceAlong,
-        so.lateralOffset,
-        0,
-        so.halfWidth,
-        so.halfLength,
-        'obstacle',
-        false
-      );
-    }
-    this.obstacleSnapshots.length = obWrite;
+
+    const aiStart = typeof performance !== 'undefined' && (import.meta as { env?: { DEV?: boolean } }).env?.DEV
+      ? performance.now()
+      : 0;
+    let standingsDirty = false;
 
     // 2. Step all 4 race competitors (Player + 3 CPU opponents)
     for (let i = 0; i < this.racers.length; i++) {
       const r = this.racers[i];
-      const info = this.track.getProgressInfo(r.physics.state.x, r.physics.state.z, r.trackHint);
 
       // Auto-recover overturned/wrecked CPU competitors after 3.2s (upright 360° landings stay active!)
       if (!r.isPlayer && !r.finished) {
@@ -405,6 +473,7 @@ export class RaceManager {
             r.physics.state.damage = Math.min(60, r.physics.state.damage * 0.45);
             r.physics.state.isDestroyed = false;
             r.physics.state.y = safeInfo.roadY;
+            r.surface = safeInfo.surface;
           } else {
             this.cpuOverturnTimers.set(r.id, timer);
           }
@@ -462,7 +531,7 @@ export class RaceManager {
       r.physics.step(
         safeDt,
         input,
-        info.surface,
+        r.surface,
         (x, z, yaw, hw, hl) => this.track.resolveCollision(x, z, yaw, hw, hl, r.trackHint)
       );
 
@@ -472,6 +541,7 @@ export class RaceManager {
       r.lateralOffset = postInfo.lateralOffset;
       r.roadY = postInfo.roadY;
       r.roadSlope = postInfo.roadSlope;
+      r.surface = postInfo.surface;
 
       const absKmh = Math.abs(r.physics.state.speedKmh);
       if (absKmh > r.topSpeedKmh) r.topSpeedKmh = absKmh;
@@ -479,6 +549,7 @@ export class RaceManager {
       if (!r.finished && postInfo.finished && this.phase === 'racing') {
         r.finished = true;
         r.finishTimeSec = this.elapsedRaceSec;
+        standingsDirty = true;
         if (r.isPlayer) {
           this.phase = 'finished';
           for (let j = 0; j < this.racers.length; j++) {
@@ -506,46 +577,45 @@ export class RaceManager {
       muzzleWorldResolver
     );
 
-    // 5. Unified VehicleCombatSolver across racers + police + two-way traffic
-    this.allCombatBodies.length = 0;
+    if (aiStart > 0) {
+      this.lastAiMs = performance.now() - aiStart;
+    }
+
+    // 5. Unified VehicleCombatSolver across racers + police + two-way traffic (zero-GC pooled array)
+    let cbWrite = 0;
     for (let i = 0; i < this.racers.length; i++) {
       const r = this.racers[i];
-      this.allCombatBodies.push({
-        id: r.id,
-        spec: r.spec,
-        physics: r.physics,
-        isHeavyUnit: false,
-      });
+      cbWrite = this.pushCombatBody(cbWrite, r.id, r.spec, r.physics, false);
     }
     for (let i = 0; i < this.pursuit.units.length; i++) {
       const u = this.pursuit.units[i];
-      this.allCombatBodies.push({
-        id: u.id,
-        spec: u.spec,
-        physics: u.physics,
-        isHeavyUnit: u.category === 'heavy_suv',
-      });
+      cbWrite = this.pushCombatBody(cbWrite, u.id, u.spec, u.physics, u.category === 'heavy_suv');
     }
     for (let i = 0; i < this.traffic.units.length; i++) {
       const t = this.traffic.units[i];
-      this.allCombatBodies.push({
-        id: t.id,
-        spec: t.combatSpec,
-        physics: t.physics,
-        isHeavyUnit: t.category === 'box_truck',
-      });
+      cbWrite = this.pushCombatBody(cbWrite, t.id, t.combatSpec, t.physics, t.category === 'box_truck');
     }
+    this.allCombatBodies.length = cbWrite;
     resolveVehiclePairCollisions(this.allCombatBodies);
 
     // 6. Post-collision pursuit takedowns, explosions, wreck cleanup & multi-target projectile sweep
     this.pursuit.stepPostCollision(safeDt, this.racers);
 
-    // 7. Update live route-relative standings
-    this.recomputeStandings();
+    // 7. Update live route-relative standings at ~10 Hz (or immediately on finish/phase transition)
+    this.standingsRefreshTimer -= safeDt;
+    if (standingsDirty || this.standingsRefreshTimer <= 0) {
+      this.standingsRefreshTimer = 0.1;
+      this.recomputeStandings();
+    }
   }
 
   private recomputeStandings(): void {
-    const sorted = [...this.racers].sort((a, b) => {
+    const order = this.standingsOrder;
+    order.length = this.racers.length;
+    for (let i = 0; i < this.racers.length; i++) {
+      order[i] = this.racers[i];
+    }
+    order.sort((a, b) => {
       if (a.finished && b.finished) {
         return (a.finishTimeSec ?? 1e9) - (b.finishTimeSec ?? 1e9);
       }
@@ -558,10 +628,29 @@ export class RaceManager {
       return b.distanceAlong - a.distanceAlong;
     });
 
-    const leaderDist = sorted.length > 0 ? sorted[0].distanceAlong : 0;
-    this.standingsCache = sorted.map((r, idx) => {
+    const leaderDist = order.length > 0 ? order[0].distanceAlong : 0;
+    const cache = this.standingsCache;
+    cache.length = order.length;
+    for (let idx = 0; idx < order.length; idx++) {
+      const r = order[idx];
       r.position = idx + 1;
-      return {
+      const prev = cache[idx];
+      const nextDist = Math.round(r.distanceAlong);
+      const nextSpd = Math.abs(Math.round(r.physics.state.speedKmh));
+      const nextGap = Math.max(0, Math.round(leaderDist - r.distanceAlong));
+      if (
+        prev &&
+        prev.id === r.id &&
+        prev.position === idx + 1 &&
+        prev.distanceMeters === nextDist &&
+        prev.speedKmh === nextSpd &&
+        prev.gapMeters === nextGap &&
+        prev.finished === r.finished &&
+        prev.finishTimeSec === r.finishTimeSec
+      ) {
+        continue;
+      }
+      cache[idx] = {
         id: r.id,
         vehicleId: r.spec.id,
         displayName: r.spec.displayName,
@@ -570,13 +659,13 @@ export class RaceManager {
         colorHex: r.spec.visual.paintColor,
         position: idx + 1,
         progress: r.progress,
-        distanceMeters: Math.round(r.distanceAlong),
-        speedKmh: Math.abs(Math.round(r.physics.state.speedKmh)),
+        distanceMeters: nextDist,
+        speedKmh: nextSpd,
         finished: r.finished,
         finishTimeSec: r.finishTimeSec,
-        gapMeters: Math.max(0, Math.round(leaderDist - r.distanceAlong)),
+        gapMeters: nextGap,
       };
-    });
+    }
   }
 
   public getHudState(): RaceHudState {
@@ -591,7 +680,8 @@ export class RaceManager {
   }
 
   public getMinimapBlips(): MiniMapBlip[] {
-    const blips: MiniMapBlip[] = [];
+    const blips = this.minimapBlipsCache;
+    blips.length = 0;
     this.traffic.appendMinimapBlips(blips);
     for (let i = 0; i < this.racers.length; i++) {
       const r = this.racers[i];

@@ -56,7 +56,7 @@ import { TrackLayout } from './world/TrackLayout';
 const FIXED_PHYSICS_DT = 1 / 120; // 120 Hz deterministic vehicle physics
 const MAX_FRAME_DT = 0.05;
 const MENU_FRAME_INTERVAL_MS = 1000 / 30; // ~30 FPS cadence for menu & garage turntable
-const HUD_PUBLISH_INTERVAL = 1 / 20; // 20 Hz React HUD snapshots (zero loop stalls)
+const HUD_PUBLISH_INTERVAL = 1 / 15; // 15 Hz React HUD snapshots (smooth UI, lower GC churn)
 const MAX_DYNAMIC_STREET_LIGHTS = 8;
 const COOL_LAMP_COLOR = 0xeef3fa;
 const WARM_LAMP_COLOR = 0xffb95e;
@@ -197,6 +197,22 @@ export class GameEngine {
   private fpsSamples = 0;
   private fpsAccum = 0;
   private currentFps = 60;
+  private lampPoolTimer = 0;
+  private lastLampScanX = 1e9;
+  private lastLampScanZ = 1e9;
+  private worldAnimTimer = 0;
+
+  // Lightweight dev-only performance diagnostics ring buffer (zero overhead in prod)
+  private readonly frameMsRing = new Float32Array(120);
+  private readonly frameMsSortScratch = new Float32Array(120);
+  private frameRingCursor = 0;
+  private frameRingCount = 0;
+  private lastPhysicsMs = 0;
+  private lastPhysicsSubsteps = 0;
+  private lastAvgFrameMs = 16.6;
+  private lastMaxFrameMs = 16.6;
+  private lastOnePercentLowFps = 60;
+  private lastGpuMs: number | null = null;
 
   private elapsedRunSec = 0;
   private runStarted = false;
@@ -389,18 +405,9 @@ export class GameEngine {
     this.scene.environment = this.pmremEnv.texture;
     this.scene.environmentIntensity = 0.88;
 
-    this.composer = new EffectComposer(this.renderer);
-    this.composer.addPass(new RenderPass(this.scene, this.camera));
-    this.bloomPass = new UnrealBloomPass(
-      new THREE.Vector2(Math.max(1, Math.floor(width * 0.5)), Math.max(1, Math.floor(height * 0.5))),
-      0.20,
-      0.36,
-      0.98
-    );
-    this.composer.addPass(this.bloomPass);
-    this.motionBlurPass = new ShaderPass(RadialMotionBlurShader);
-    this.composer.addPass(this.motionBlurPass);
-    this.composer.addPass(new OutputPass());
+    // Lazily allocate post-processing composer ONLY when bloom or motion blur is actually active
+    // (saves VRAM & full-screen render-target overhead on LOW and MEDIUM tiers)
+    this.ensureComposerReadyIfNeeded();
 
     this.skyDome = new NightSkyDome();
     this.skyDome.update(this.totalTimeSec, this.camera.position);
@@ -985,7 +992,7 @@ export class GameEngine {
     const shadowsOn = !this.isSoftwareGl && preset.shadowsEnabled;
     this.renderer.shadowMap.enabled = shadowsOn;
 
-    if (!this.worldInitialized || !this.keyLight || !this.worldMesh || !this.vehicleEffects || !this.bloomPass || !this.motionBlurPass) {
+    if (!this.worldInitialized || !this.keyLight || !this.worldMesh || !this.vehicleEffects) {
       this.handleResize();
       return;
     }
@@ -1013,16 +1020,42 @@ export class GameEngine {
     });
 
     this.useBloom = !this.isSoftwareGl && preset.bloomEnabled;
-    this.bloomPass.enabled = this.useBloom;
     this.useMotionBlur = !this.isSoftwareGl && preset.motionBlurEnabled;
-    this.motionBlurPass.enabled = this.useMotionBlur;
-    if (!this.useMotionBlur) {
-      this.motionBlurStrength = 0;
-      this.motionBlurPass.uniforms.uStrength.value = 0;
+    this.ensureComposerReadyIfNeeded();
+    if (this.bloomPass) {
+      this.bloomPass.enabled = this.useBloom;
+    }
+    if (this.motionBlurPass) {
+      this.motionBlurPass.enabled = this.useMotionBlur;
+      if (!this.useMotionBlur) {
+        this.motionBlurStrength = 0;
+        this.motionBlurPass.uniforms.uStrength.value = 0;
+      }
     }
 
     this.applyEnvironmentPreset(this.environmentId);
     this.handleResize();
+  }
+
+  private ensureComposerReadyIfNeeded(): void {
+    if (!(this.useBloom || this.useMotionBlur)) return;
+    if (this.composer) return;
+    const width = Math.max(1, this.container.clientWidth);
+    const height = Math.max(1, this.container.clientHeight);
+    this.composer = new EffectComposer(this.renderer);
+    this.composer.addPass(new RenderPass(this.scene, this.camera));
+    this.bloomPass = new UnrealBloomPass(
+      new THREE.Vector2(Math.max(1, Math.floor(width * 0.5)), Math.max(1, Math.floor(height * 0.5))),
+      0.20,
+      0.36,
+      0.98
+    );
+    this.bloomPass.enabled = this.useBloom;
+    this.composer.addPass(this.bloomPass);
+    this.motionBlurPass = new ShaderPass(RadialMotionBlurShader);
+    this.motionBlurPass.enabled = this.useMotionBlur;
+    this.composer.addPass(this.motionBlurPass);
+    this.composer.addPass(new OutputPass());
   }
 
   private updateMoonLightRig(): void {
@@ -1044,7 +1077,7 @@ export class GameEngine {
     );
   }
 
-  private updateStreetLightPool(): void {
+  private updateStreetLightPool(force = false): void {
     if (!this.worldMesh) return;
     const count = this.activeStreetLightCount;
     if (count <= 0) return;
@@ -1055,6 +1088,14 @@ export class GameEngine {
 
     const vx = this.physics.state.x;
     const vz = this.physics.state.z;
+    const movedDx = vx - this.lastLampScanX;
+    const movedDz = vz - this.lastLampScanZ;
+    if (!force && this.lampPoolTimer > 0 && movedDx * movedDx + movedDz * movedDz < 36) {
+      return;
+    }
+    this.lampPoolTimer = 0.12;
+    this.lastLampScanX = vx;
+    this.lastLampScanZ = vz;
 
     for (let k = 0; k < count; k++) {
       this.pickedLampIndices[k] = -1;
@@ -1149,6 +1190,10 @@ export class GameEngine {
     this.hudTimer = 0;
     this.fpsAccum = 0;
     this.fpsSamples = 0;
+    this.lampPoolTimer = 0;
+    this.lastLampScanX = 1e9;
+    this.lastLampScanZ = 1e9;
+    this.worldAnimTimer = 0;
   }
 
   private cancelScheduledFrame(): void {
@@ -1179,10 +1224,33 @@ export class GameEngine {
     if (rawDt > 0.0005 && rawDt < 1.0) {
       this.fpsAccum += 1 / rawDt;
       this.fpsSamples += 1;
+      if (import.meta.env.DEV) {
+        const ms = rawDt * 1000;
+        this.frameMsRing[this.frameRingCursor] = ms;
+        this.frameRingCursor = (this.frameRingCursor + 1) % this.frameMsRing.length;
+        if (this.frameRingCount < this.frameMsRing.length) this.frameRingCount += 1;
+      }
       if (this.fpsSamples >= 12) {
         this.currentFps = Math.round(this.fpsAccum / this.fpsSamples);
         this.fpsAccum = 0;
         this.fpsSamples = 0;
+        if (import.meta.env.DEV && this.frameRingCount >= 10) {
+          const n = this.frameRingCount;
+          let sum = 0;
+          let max = 0;
+          for (let i = 0; i < n; i++) {
+            const v = this.frameMsRing[i];
+            this.frameMsSortScratch[i] = v;
+            sum += v;
+            if (v > max) max = v;
+          }
+          const slice = this.frameMsSortScratch.subarray(0, n);
+          slice.sort();
+          const p99Ms = slice[Math.min(n - 1, Math.floor(n * 0.99))];
+          this.lastAvgFrameMs = Number((sum / n).toFixed(1));
+          this.lastMaxFrameMs = Number(max.toFixed(1));
+          this.lastOnePercentLowFps = p99Ms > 0.1 ? Math.round(1000 / p99Ms) : this.currentFps;
+        }
       }
     }
   }
@@ -1308,8 +1376,6 @@ export class GameEngine {
     const skyDome = this.skyDome!;
     const vehicleEffects = this.vehicleEffects!;
     const projectileRenderer = this.projectileRenderer!;
-    const composer = this.composer!;
-    const motionBlurPass = this.motionBlurPass!;
     const sirenGlowLight = this.sirenGlowLight!;
 
     // Live Environment Preview on the actual 6.49 km track scene
@@ -1329,8 +1395,8 @@ export class GameEngine {
       this.vehicleMesh.syncFromPhysics(this.physics.state, this.physics.config, dt, 0, 0);
       worldMesh.update(this.totalTimeSec);
       skyDome.update(this.totalTimeSec, this.camera.position);
-      if (this.useBloom) {
-        composer.render();
+      if (this.useBloom && this.composer) {
+        this.composer.render();
       } else {
         this.renderer.render(this.scene, this.camera);
       }
@@ -1341,10 +1407,11 @@ export class GameEngine {
     const currentInput = this.input.sample();
     const pursuit = this.raceManager.pursuit;
 
-    // Fixed-timestep 120 Hz unified simulation (4-car Race + Two-Way Traffic + Multi-Competitor Police Pursuit)
+    // Fixed-timestep 120 Hz unified simulation with bounded catch-up (prevents spiral-of-death spikes)
     this.accumulator += dt;
     let steps = 0;
-    const maxSteps = 8;
+    const maxSteps = 4;
+    const physStart = import.meta.env.DEV ? performance.now() : 0;
     while (this.accumulator >= FIXED_PHYSICS_DT && steps < maxSteps) {
       this.raceManager.step(FIXED_PHYSICS_DT, currentInput, (unitId) => {
         const entry = this.activePoliceMeshes.get(unitId);
@@ -1380,6 +1447,14 @@ export class GameEngine {
 
       this.accumulator -= FIXED_PHYSICS_DT;
       steps += 1;
+    }
+    if (steps === maxSteps && this.accumulator > FIXED_PHYSICS_DT) {
+      // Discard excess lag rather than triggering a spiral of death on slow frames
+      this.accumulator = 0;
+    }
+    if (import.meta.env.DEV) {
+      this.lastPhysicsMs = performance.now() - physStart;
+      this.lastPhysicsSubsteps = steps;
     }
 
     const playerRacer = this.raceManager.player;
@@ -1496,18 +1571,21 @@ export class GameEngine {
       const distSq = dx * dx + dz * dz;
       const dist = Math.sqrt(distSq);
 
-      entry.mesh.updatePoliceVisuals(
-        this.totalTimeSec,
-        !u.wrecked,
-        u.physics.state.isDestroyed,
-        distSq,
-        u.weaponState,
-        u.aimWorldX,
-        u.aimWorldY,
-        u.aimWorldZ,
-        dt,
-        u.wrecked
-      );
+      // Distance-cull heavy articulated police visuals (lightbars, officer aiming rig) beyond 160 m
+      if (distSq < 25600 || u.wrecked) {
+        entry.mesh.updatePoliceVisuals(
+          this.totalTimeSec,
+          !u.wrecked,
+          u.physics.state.isDestroyed,
+          distSq,
+          u.weaponState,
+          u.aimWorldX,
+          u.aimWorldY,
+          u.aimWorldZ,
+          dt,
+          u.wrecked
+        );
+      }
 
       if (u.wrecked || u.physics.state.damage >= 55) {
         const acc = (this.policeSmokeAccum.get(u.id) ?? 0) + dt;
@@ -1562,9 +1640,18 @@ export class GameEngine {
     const absSpeedKmh = Math.abs(this.physics.state.speedKmh);
 
     this.updateMoonLightRig();
+    this.lampPoolTimer -= dt;
     this.updateStreetLightPool();
     this.chaseCamera.update(dt, this.physics.state, this.camera);
-    worldMesh.update(this.totalTimeSec);
+    if (this.graphicsQuality === 'low') {
+      this.worldAnimTimer -= dt;
+      if (this.worldAnimTimer <= 0) {
+        this.worldAnimTimer = 0.066;
+        worldMesh.update(this.totalTimeSec);
+      }
+    } else {
+      worldMesh.update(this.totalTimeSec);
+    }
     skyDome.update(this.totalTimeSec, this.camera.position);
     vehicleEffects.update(dt, this.physics.state, this.camera);
 
@@ -1633,16 +1720,16 @@ export class GameEngine {
     }
 
     // Smoothly drive peripheral radial motion blur from vehicle speed (0 <= 70 km/h)
-    if (this.useMotionBlur) {
+    if (this.useMotionBlur && this.motionBlurPass) {
       const speedNorm = THREE.MathUtils.clamp((absSpeedKmh - 70) / 180, 0, 1);
       const targetBlur = speedNorm * speedNorm * 0.016;
       this.motionBlurStrength = THREE.MathUtils.damp(this.motionBlurStrength, targetBlur, 7.5, dt);
-      motionBlurPass.uniforms.uStrength.value = this.motionBlurStrength;
+      this.motionBlurPass.uniforms.uStrength.value = this.motionBlurStrength;
     }
 
-    // Use composer whenever selective bloom or peripheral motion blur is enabled
-    if (this.useBloom || this.useMotionBlur) {
-      composer.render();
+    // Use composer ONLY when selective bloom or peripheral motion blur is enabled
+    if ((this.useBloom || this.useMotionBlur) && this.composer) {
+      this.composer.render();
     } else {
       this.renderer.render(this.scene, this.camera);
     }
@@ -1695,6 +1782,27 @@ export class GameEngine {
       audioEnabled: this.audioInitialized && !this.audioMuted && this.audioBus?.state === 'running',
       audioMuted: this.audioMuted,
       engineAudioState: this.engineAudio?.getState() ?? 'off',
+      ...(import.meta.env.DEV
+        ? {
+            perf: {
+              frameMs: this.lastAvgFrameMs,
+              maxFrameMs: this.lastMaxFrameMs,
+              fps: this.currentFps,
+              onePercentLowFps: this.lastOnePercentLowFps,
+              physicsMs: Number(this.lastPhysicsMs.toFixed(2)),
+              physicsSubsteps: this.lastPhysicsSubsteps,
+              aiMs: Number(this.raceManager.lastAiMs.toFixed(2)),
+              drawCalls: this.renderer.info.render.calls,
+              triangles: this.renderer.info.render.triangles,
+              geometries: this.renderer.info.memory.geometries,
+              activeEntities:
+                this.raceManager.racers.length +
+                this.raceManager.traffic.units.length +
+                this.raceManager.pursuit.units.length,
+              gpuMs: this.lastGpuMs,
+            },
+          }
+        : {}),
       activeControls: {
         left: this.input.isActionActive('left'),
         right: this.input.isActionActive('right'),

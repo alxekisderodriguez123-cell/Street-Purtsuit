@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { memo, useMemo } from 'react';
 import type { MiniMapBlip, TrackPoint } from '../game/types';
 
 interface MiniMapProps {
@@ -14,7 +14,7 @@ interface MiniMapProps {
  * Renders the exact geometric Point A -> Point B spline, live player arrow,
  * and competitive rivals / red-blue police pursuit unit blips.
  */
-export function MiniMap({ points, playerX, playerZ, playerYawDeg, blips = [] }: MiniMapProps) {
+export const MiniMap = memo(function MiniMap({ points, playerX, playerZ, playerYawDeg, blips = [] }: MiniMapProps) {
   const { pathD, mapCoord, startPt, finishPt } = useMemo(() => {
     if (points.length === 0) {
       return {
@@ -75,7 +75,7 @@ export function MiniMap({ points, playerX, playerZ, playerYawDeg, blips = [] }: 
 
   return (
     <div
-      className="relative h-20 w-20 sm:h-24 sm:w-24 overflow-hidden rounded-full border border-slate-500/45 bg-[#0b101b]/82 shadow-lg"
+      className="liquid-glass-hud relative h-20 w-20 sm:h-24 sm:w-24 overflow-hidden rounded-full"
       aria-label="Minimapa del recorrido"
     >
       <svg viewBox="0 0 100 100" className="h-full w-full">
@@ -153,4 +153,4 @@ export function MiniMap({ points, playerX, playerZ, playerYawDeg, blips = [] }: 
       </svg>
     </div>
   );
-}
+});

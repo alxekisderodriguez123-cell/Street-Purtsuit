@@ -43,10 +43,15 @@ export class VehicleEffects {
   private explosionPlayed = false;
 
   private readonly disposables: Array<THREE.BufferGeometry | THREE.Material> = [];
+  private slotWasVisible: Uint8Array;
+  private activeCount = 0;
+  private buffersDirty = false;
+  private highWaterSlot = 0;
 
   constructor(textures: ProceduralTextureSet, maxParticles = 150, initialBudget = 96) {
     this.maxParticles = maxParticles;
     this.activeBudget = Math.min(maxParticles, initialBudget);
+    this.slotWasVisible = new Uint8Array(maxParticles);
 
     const geo = new THREE.PlaneGeometry(1, 1);
     const mat = new THREE.MeshBasicMaterial({
@@ -91,12 +96,30 @@ export class VehicleEffects {
 
   public setBudget(budget: number): void {
     this.activeBudget = Math.max(24, Math.min(this.maxParticles, budget));
+    if (this.cursor >= this.activeBudget) {
+      this.cursor = 0;
+    }
   }
 
   public clear(): void {
+    let anyHidden = false;
     for (let i = 0; i < this.maxParticles; i++) {
       this.slots[i].active = false;
+      if (this.slotWasVisible[i]) {
+        this.slotWasVisible[i] = 0;
+        _dummy.position.set(0, -100, 0);
+        _dummy.scale.set(0, 0, 0);
+        _dummy.updateMatrix();
+        this.mesh.setMatrixAt(i, _dummy.matrix);
+        anyHidden = true;
+      }
     }
+    if (anyHidden) {
+      this.mesh.instanceMatrix.needsUpdate = true;
+    }
+    this.activeCount = 0;
+    this.highWaterSlot = 0;
+    this.buffersDirty = false;
     this.lastCollisionCount = 0;
     this.explosionPlayed = false;
     this.damageSmokeAccum = 0;
@@ -114,8 +137,15 @@ export class VehicleEffects {
     sizeEnd: number,
     maxAge: number
   ): void {
-    const slot = this.slots[this.cursor];
-    this.cursor = (this.cursor + 1) % this.activeBudget;
+    const idx = this.cursor;
+    const slot = this.slots[idx];
+    this.cursor = (idx + 1) % this.activeBudget;
+    if (!slot.active) {
+      this.activeCount += 1;
+    }
+    if (idx + 1 > this.highWaterSlot) {
+      this.highWaterSlot = idx + 1;
+    }
     slot.active = true;
     slot.kind = kind;
     slot.age = 0;
@@ -128,6 +158,7 @@ export class VehicleEffects {
     slot.vz = vz;
     slot.sizeStart = sizeStart;
     slot.sizeEnd = sizeEnd;
+    this.buffersDirty = true;
   }
 
   /**
@@ -475,27 +506,48 @@ export class VehicleEffects {
       }
     }
 
-    // Integrate & billboard active particles toward camera
+    // Integrate & billboard ONLY active particles (zero wasted CPU/GPU uploads on idle frames)
+    if (this.activeCount <= 0 && !this.buffersDirty) {
+      return;
+    }
+
     const camQuat = camera.quaternion;
-    for (let i = 0; i < this.maxParticles; i++) {
+    const scanLimit = Math.min(this.maxParticles, Math.max(this.activeBudget, this.highWaterSlot));
+    let matrixDirty = false;
+    let colorDirty = false;
+    let nextHighWater = 0;
+
+    for (let i = 0; i < scanLimit; i++) {
       const slot = this.slots[i];
       if (!slot.active) {
-        _dummy.position.set(0, -100, 0);
-        _dummy.scale.set(0, 0, 0);
-        _dummy.updateMatrix();
-        this.mesh.setMatrixAt(i, _dummy.matrix);
+        if (this.slotWasVisible[i]) {
+          this.slotWasVisible[i] = 0;
+          _dummy.position.set(0, -100, 0);
+          _dummy.scale.set(0, 0, 0);
+          _dummy.updateMatrix();
+          this.mesh.setMatrixAt(i, _dummy.matrix);
+          matrixDirty = true;
+        }
         continue;
       }
 
       slot.age += safeDt;
       if (slot.age >= slot.maxAge) {
         slot.active = false;
-        _dummy.position.set(0, -100, 0);
-        _dummy.scale.set(0, 0, 0);
-        _dummy.updateMatrix();
-        this.mesh.setMatrixAt(i, _dummy.matrix);
+        this.activeCount = Math.max(0, this.activeCount - 1);
+        if (this.slotWasVisible[i]) {
+          this.slotWasVisible[i] = 0;
+          _dummy.position.set(0, -100, 0);
+          _dummy.scale.set(0, 0, 0);
+          _dummy.updateMatrix();
+          this.mesh.setMatrixAt(i, _dummy.matrix);
+          matrixDirty = true;
+        }
         continue;
       }
+
+      nextHighWater = i + 1;
+      this.slotWasVisible[i] = 1;
 
       if (slot.kind === 'spark') {
         slot.vy -= 14.5 * safeDt;
@@ -522,33 +574,33 @@ export class VehicleEffects {
       _dummy.scale.set(scale * fade + 0.01, scale * fade + 0.01, 1);
       _dummy.updateMatrix();
       this.mesh.setMatrixAt(i, _dummy.matrix);
+      matrixDirty = true;
 
       if (slot.kind === 'smoke') {
         _color.setRGB(0.76 * (1 - t * 0.25), 0.84 * (1 - t * 0.22), 0.94 * (1 - t * 0.18));
       } else if (slot.kind === 'exhaust') {
         _color.setRGB(0.45, 0.62, 0.84);
       } else if (slot.kind === 'spark') {
-        // Hot orange-yellow metallic sparks cooling toward deep amber
         _color.setRGB(1.0, Math.max(0.28, 0.86 - t * 0.56), Math.max(0.05, 0.28 - t * 0.25));
       } else if (slot.kind === 'debris') {
-        // Gray concrete dust/debris
         const g = 0.52 * (1 - t * 0.35);
         _color.setRGB(g * 1.02, g, g * 0.96);
       } else if (slot.kind === 'fire') {
-        // Fiery orange-yellow core cooling toward deep crimson
         _color.setRGB(1.0, Math.max(0.18, 0.82 - t * 0.68), Math.max(0.02, 0.22 - t * 0.20));
       } else if (slot.kind === 'dark_smoke') {
-        // Thick charred charcoal smoke plume
         const s = 0.14 + t * 0.10;
         _color.setRGB(s, s * 0.96, s * 0.94);
       } else {
         _color.setRGB(0.55, 0.78, 0.98);
       }
       this.mesh.setColorAt(i, _color);
+      colorDirty = true;
     }
 
-    this.mesh.instanceMatrix.needsUpdate = true;
-    if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
+    this.highWaterSlot = nextHighWater;
+    this.buffersDirty = false;
+    if (matrixDirty) this.mesh.instanceMatrix.needsUpdate = true;
+    if (colorDirty && this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
   }
 
   public dispose(): void {

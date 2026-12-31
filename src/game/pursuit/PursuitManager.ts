@@ -9,6 +9,7 @@ import type {
   PoliceVehicleCategory,
   PursuitHudState,
   RaceDifficulty,
+  SurfaceProperties,
 } from '../types';
 import { getPoliceSpecByCategory, type VehicleSpec } from '../vehicles/VehicleCatalog';
 import type { TrackLayout } from '../world/TrackLayout';
@@ -33,6 +34,7 @@ export interface PoliceUnitEntity {
   lateralOffset: number;
   roadY: number;
   roadSlope: number;
+  surface: SurfaceProperties;
   aiState: PoliceAiState;
   weaponState: OfficerWeaponState;
   wrecked: boolean;
@@ -87,6 +89,7 @@ export class PursuitManager {
   private nextUnitSeq = 1;
   private seededInitialWave = false;
   private readonly targetBodies: ProjectileTargetBody[] = [];
+  private readonly targetCountsMap = new Map<string, number>();
 
   constructor(track: TrackLayout, difficulty: RaceDifficulty = 'normal') {
     this.track = track;
@@ -166,7 +169,10 @@ export class PursuitManager {
     const diffMult = PURSUIT_DIFFICULTY_MULT[this.difficulty] ?? 0.96;
 
     // 2. Spawn police reinforcements targeting varied competitors (player + CPU rivals)
-    const activeLiveCount = this.units.filter((u) => !u.wrecked).length;
+    let activeLiveCount = 0;
+    for (let i = 0; i < this.units.length; i++) {
+      if (!this.units[i].wrecked) activeLiveCount += 1;
+    }
     this.spawnCooldownSec -= safeDt;
     if (activeLiveCount < tier.maxActiveUnits && this.spawnCooldownSec <= 0 && !player.finished) {
       const cat = this.pickCategoryForTier(tier.allowedCategories);
@@ -196,7 +202,6 @@ export class PursuitManager {
       u.aimWorldY = aimY;
       u.aimWorldZ = aimZ;
 
-      const uPre = this.track.getProgressInfo(u.physics.state.x, u.physics.state.z, u.trackHint);
       const stepRes = u.ai.step({
         dt: safeDt,
         policeState: u.physics.state,
@@ -223,7 +228,7 @@ export class PursuitManager {
       u.physics.step(
         safeDt,
         stepRes.input,
-        uPre.surface,
+        u.surface,
         (x, z, yaw, hw, hl) => this.track.resolveCollision(x, z, yaw, hw, hl, u.trackHint)
       );
 
@@ -232,6 +237,7 @@ export class PursuitManager {
       u.lateralOffset = uPost.lateralOffset;
       u.roadY = uPost.roadY;
       u.roadSlope = uPost.roadSlope;
+      u.surface = uPost.surface;
 
       // Weapon fire -> projectile toward assigned competitor (Player or CPU rival!)
       if (stepRes.fireShotNow && !u.wrecked) {
@@ -356,7 +362,8 @@ export class PursuitManager {
   }
 
   private pickLeastPressuredTarget(racers: readonly RacerEntity[], fallback: RacerEntity): RacerEntity {
-    const targetCounts = new Map<string, number>();
+    const targetCounts = this.targetCountsMap;
+    targetCounts.clear();
     for (let i = 0; i < this.units.length; i++) {
       if (this.units[i].wrecked) continue;
       const tid = this.units[i].targetId;
@@ -431,9 +438,16 @@ export class PursuitManager {
   }
 
   private pickCategoryForTier(allowed: readonly PoliceVehicleCategory[]): PoliceVehicleCategory {
-    const liveCats = new Set(this.units.filter((u) => !u.wrecked).map((u) => u.category));
     for (let i = allowed.length - 1; i >= 0; i--) {
-      if (!liveCats.has(allowed[i])) return allowed[i];
+      const candidate = allowed[i];
+      let present = false;
+      for (let j = 0; j < this.units.length; j++) {
+        if (!this.units[j].wrecked && this.units[j].category === candidate) {
+          present = true;
+          break;
+        }
+      }
+      if (!present) return candidate;
     }
     return allowed[Math.floor(Math.random() * allowed.length)];
   }
@@ -441,8 +455,10 @@ export class PursuitManager {
   private pickRoleForNewUnit(cat: PoliceVehicleCategory): PoliceTacticalRole {
     if (cat === 'heavy_suv') return 'heavy';
     if (cat === 'police_sports') return 'interceptor';
-    const hasSupport = this.units.some((u) => !u.wrecked && u.ai.role === 'support');
-    return hasSupport ? 'chase' : 'support';
+    for (let i = 0; i < this.units.length; i++) {
+      if (!this.units[i].wrecked && this.units[i].ai.role === 'support') return 'chase';
+    }
+    return 'support';
   }
 
   public spawnPoliceUnitForTarget(
@@ -510,6 +526,7 @@ export class PursuitManager {
       lateralOffset: info.lateralOffset,
       roadY: info.roadY,
       roadSlope: info.roadSlope,
+      surface: info.surface,
       aiState: 'pursuit',
       weaponState: 'holding',
       wrecked: false,
@@ -526,15 +543,16 @@ export class PursuitManager {
   }
 
   public getHudState(): PursuitHudState {
-    const activeUnits = this.units.filter((u) => !u.wrecked);
+    let activeCount = 0;
     let dominantState: PoliceAiState = 'patrol';
-    for (let i = 0; i < activeUnits.length; i++) {
-      const st = activeUnits[i].aiState;
+    for (let i = 0; i < this.units.length; i++) {
+      const u = this.units[i];
+      if (u.wrecked) continue;
+      activeCount += 1;
+      const st = u.aiState;
       if (st === 'aggressive_engagement') {
         dominantState = st;
-        break;
-      }
-      if (st === 'interception' || st === 'pursuit') {
+      } else if (dominantState !== 'aggressive_engagement' && (st === 'interception' || st === 'pursuit')) {
         dominantState = st;
       }
     }
@@ -542,7 +560,7 @@ export class PursuitManager {
     return {
       active: this.active,
       escalationLevel: this.escalationLevel,
-      activeUnits: activeUnits.length,
+      activeUnits: activeCount,
       takedowns: this.takedowns,
       dominantState,
       underFire: this.underFireTimer > 0,

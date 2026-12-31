@@ -1,5 +1,5 @@
 import { VehiclePhysics } from '../physics/VehiclePhysics';
-import type { MiniMapBlip, TrafficCategory, VehicleInput } from '../types';
+import type { MiniMapBlip, SurfaceProperties, TrafficCategory, VehicleInput } from '../types';
 import type { TrackLayout } from '../world/TrackLayout';
 import {
   pickRandomTrafficCategory,
@@ -41,9 +41,14 @@ export interface TrafficUnitEntity {
   lateralOffset: number;
   roadY: number;
   roadSlope: number;
+  halfWidth: number;
+  surface: SurfaceProperties;
   crashed: boolean;
   wreckTimerSec: number;
   smoothedSteer: number;
+  decisionTimer: number;
+  cachedThrottle: number;
+  cachedBrake: number;
 }
 
 export interface TrafficObstacleSnapshot {
@@ -131,7 +136,10 @@ export class TrafficManager {
     // 2. Spawn incoming (-1) and outgoing (+1) vehicles continuously after launch
     this.spawnCooldownSec -= safeDt;
     if (raceElapsedSec >= 0.6 && this.units.length < TARGET_TRAFFIC_COUNT && this.spawnCooldownSec <= 0) {
-      const incomingCount = this.units.filter((u) => u.direction === -1).length;
+      let incomingCount = 0;
+      for (let i = 0; i < this.units.length; i++) {
+        if (this.units[i].direction === -1) incomingCount += 1;
+      }
       const outgoingCount = this.units.length - incomingCount;
       const spawnIncoming = incomingCount <= outgoingCount ? Math.random() < 0.7 : Math.random() < 0.35;
 
@@ -155,11 +163,10 @@ export class TrafficManager {
       }
     }
 
-    // 3. Step lane-following kinematics + physics per traffic vehicle
+    // 3. Step lane-following decisions (~30 Hz) + deterministic physics (120 Hz) per traffic vehicle
     for (let i = 0; i < this.units.length; i++) {
       const u = this.units[i];
       const ps = u.physics.state;
-      const info = this.track.getProgressInfo(ps.x, ps.z, u.trackHint);
 
       if (
         !u.crashed &&
@@ -178,62 +185,70 @@ export class TrafficManager {
         this.sharedInput.brake = ps.speed > 1.5 ? 0.85 : 0.25;
         this.sharedInput.handbrake = 0;
       } else {
-        // Lane-following steering in vehicle's travel direction (+1 or -1)
-        const targetLat = u.laneFrac * info.halfWidth;
-        const lookDist = clamp(u.distanceAlong + u.direction * (14 + ps.speed * 0.35), 2, this.track.totalLength - 4);
-        const aimPt = this.track.getPointAtDistance(lookDist);
-        const tx = aimPt.x + aimPt.nx * targetLat;
-        const tz = aimPt.z + aimPt.nz * targetLat;
+        u.decisionTimer -= safeDt;
+        if (u.decisionTimer <= 0) {
+          const decDt = 0.033;
+          u.decisionTimer = decDt;
 
-        const desiredYaw = Math.atan2(-(tx - ps.x), -(tz - ps.z));
-        const err = wrapAngle(desiredYaw - ps.yaw);
-        const rawSteer = clamp(-err * 3.4, -0.85, 0.85);
-        u.smoothedSteer += (rawSteer - u.smoothedSteer) * Math.min(1, 10 * safeDt);
+          // Lane-following steering in vehicle's travel direction (+1 or -1)
+          const targetLat = u.laneFrac * u.halfWidth;
+          const lookDist = clamp(u.distanceAlong + u.direction * (14 + ps.speed * 0.35), 2, this.track.totalLength - 4);
+          const aimPt = this.track.getPointAtDistance(lookDist);
+          const tx = aimPt.x + aimPt.nx * targetLat;
+          const tz = aimPt.z + aimPt.nz * targetLat;
 
-        // Maintain safe headway behind slower traffic in the same direction & lane
-        let desiredSpeed = u.cruiseSpeedMs;
-        for (let j = 0; j < this.units.length; j++) {
-          if (i === j) continue;
-          const other = this.units[j];
-          if (other.direction !== u.direction) continue;
-          if (Math.abs(other.laneFrac - u.laneFrac) > 0.18) continue;
-          const gap = (other.distanceAlong - u.distanceAlong) * u.direction;
-          if (gap > 0 && gap < 28) {
-            desiredSpeed = Math.min(desiredSpeed, Math.max(4, other.physics.state.speed * 0.88));
+          const desiredYaw = Math.atan2(-(tx - ps.x), -(tz - ps.z));
+          const err = wrapAngle(desiredYaw - ps.yaw);
+          const rawSteer = clamp(-err * 3.4, -0.85, 0.85);
+          u.smoothedSteer += (rawSteer - u.smoothedSteer) * Math.min(1, 10 * decDt);
+
+          // Maintain safe headway behind slower traffic in the same direction & lane
+          let desiredSpeed = u.cruiseSpeedMs;
+          for (let j = 0; j < this.units.length; j++) {
+            if (i === j) continue;
+            const other = this.units[j];
+            if (other.direction !== u.direction) continue;
+            if (Math.abs(other.laneFrac - u.laneFrac) > 0.18) continue;
+            const gap = (other.distanceAlong - u.distanceAlong) * u.direction;
+            if (gap > 0 && gap < 28) {
+              desiredSpeed = Math.min(desiredSpeed, Math.max(4, other.physics.state.speed * 0.88));
+            }
           }
-        }
 
-        // Gentle curve speed moderation for tall trucks & sedans
-        const aheadPt = this.track.getPointAtDistance(
-          clamp(u.distanceAlong + u.direction * 35, 2, this.track.totalLength - 4)
-        );
-        const absCurv = Math.abs(aheadPt.curvature);
-        if (absCurv > 0.0014) {
-          const latCap = u.category === 'box_truck' ? 5.6 : 7.8;
-          desiredSpeed = Math.min(desiredSpeed, Math.sqrt(latCap / absCurv));
-        }
+          // Gentle curve speed moderation for tall trucks & sedans
+          const aheadPt = this.track.getPointAtDistance(
+            clamp(u.distanceAlong + u.direction * 35, 2, this.track.totalLength - 4)
+          );
+          const absCurv = Math.abs(aheadPt.curvature);
+          if (absCurv > 0.0014) {
+            const latCap = u.category === 'box_truck' ? 5.6 : 7.8;
+            desiredSpeed = Math.min(desiredSpeed, Math.sqrt(latCap / absCurv));
+          }
 
-        const speedDiff = desiredSpeed - ps.localForwardSpeed;
-        let throttle = 0;
-        let brake = 0;
-        if (speedDiff > 0.8) {
-          throttle = clamp(speedDiff / 7.5, 0.28, 0.88);
-        } else if (speedDiff > -1.0) {
-          throttle = 0.22;
-        } else {
-          brake = clamp((-speedDiff - 0.5) / 8.0, 0.14, 0.78);
+          const speedDiff = desiredSpeed - ps.localForwardSpeed;
+          let throttle = 0;
+          let brake = 0;
+          if (speedDiff > 0.8) {
+            throttle = clamp(speedDiff / 7.5, 0.28, 0.88);
+          } else if (speedDiff > -1.0) {
+            throttle = 0.22;
+          } else {
+            brake = clamp((-speedDiff - 0.5) / 8.0, 0.14, 0.78);
+          }
+          u.cachedThrottle = throttle;
+          u.cachedBrake = brake;
         }
 
         this.sharedInput.steer = u.smoothedSteer;
-        this.sharedInput.throttle = throttle;
-        this.sharedInput.brake = brake;
+        this.sharedInput.throttle = u.cachedThrottle;
+        this.sharedInput.brake = u.cachedBrake;
         this.sharedInput.handbrake = 0;
       }
 
       u.physics.step(
         safeDt,
         this.sharedInput,
-        info.surface,
+        u.surface,
         (x, z, yaw, hw, hl) => this.track.resolveCollision(x, z, yaw, hw, hl, u.trackHint)
       );
 
@@ -242,6 +257,8 @@ export class TrafficManager {
       u.lateralOffset = post.lateralOffset;
       u.roadY = post.roadY;
       u.roadSlope = post.roadSlope;
+      u.halfWidth = post.halfWidth;
+      u.surface = post.surface;
     }
   }
 
@@ -315,9 +332,14 @@ export class TrafficManager {
       lateralOffset: info.lateralOffset,
       roadY: info.roadY,
       roadSlope: info.roadSlope,
+      halfWidth: info.halfWidth,
+      surface: info.surface,
       crashed: false,
       wreckTimerSec: 0,
       smoothedSteer: 0,
+      decisionTimer: (this.nextUnitSeq % 4) * 0.008,
+      cachedThrottle: 0.35,
+      cachedBrake: 0,
     });
     return true;
   }

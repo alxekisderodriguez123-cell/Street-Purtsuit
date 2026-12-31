@@ -71,6 +71,19 @@ export function GameHud({
   const rpmRatio = Math.max(0, Math.min(1, hud.rpm / hud.maxRpm));
   const gearLabel = hud.reversing || hud.gear === -1 ? 'R' : String(hud.gear);
   const progressPct = Math.round(hud.progress * 100);
+  const healthPct = hud.isDestroyed ? 0 : Math.max(0, Math.min(100, 100 - hud.damagePct));
+  const healthBarClass =
+    healthPct >= 65
+      ? 'bg-emerald-400'
+      : healthPct >= 30
+      ? 'bg-amber-400'
+      : 'bg-rose-500';
+  const healthTextClass =
+    healthPct >= 65
+      ? 'text-emerald-300'
+      : healthPct >= 30
+      ? 'text-amber-300'
+      : 'text-rose-400';
 
   // Curved RPM arc geometry (top-right speedometer)
   const arcLen = 158;
@@ -78,25 +91,55 @@ export function GameHud({
 
   return (
     <div className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between safe-pad">
-      {/* Top row: minimal title/progress left, angular speed/RPM/timer right */}
-      <div className="flex items-start justify-between gap-4">
-        {/* Top-left: brand + route progress + compact functional buttons */}
-        <div className="flex flex-col gap-2">
-          <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
-            <span className="hud-display flex items-baseline rounded-md border border-orange-400/50 bg-[#0b101b]/90 px-2 py-0.5 text-base font-black italic text-white sm:text-lg">
-              <span className="text-orange-400">{hud.race.playerPosition}</span>
-              <span className="ml-0.5 text-xs font-semibold text-slate-400">/{hud.race.totalRacers}</span>
+      {/* Top-center compact translucent Police Pursuit Alert strip (well separated from buttons, speedometer & touch areas) */}
+      {hud.pursuit.active && !hud.finished && (
+        <div
+          className="pointer-events-none fixed left-1/2 z-20 -translate-x-1/2"
+          style={{ top: 'max(12px, env(safe-area-inset-top))' }}
+        >
+          <div
+            className={`liquid-glass-hud flex items-center gap-2 whitespace-nowrap rounded-full px-3 py-1 transition-colors duration-150 ${
+              hud.pursuit.sirenPhase < 0.5
+                ? '!border-[#FF2A4B]/70 shadow-[0_0_16px_rgba(255,42,75,0.22)]'
+                : '!border-[#3B82F6]/70 shadow-[0_0_16px_rgba(59,130,246,0.22)]'
+            }`}
+          >
+            <AlertTriangle
+              className={`h-3.5 w-3.5 shrink-0 ${
+                hud.pursuit.sirenPhase < 0.5 ? 'text-[#FF2A4B]' : 'text-[#3B82F6]'
+              }`}
+            />
+            <span className="hud-display text-[10px] font-black italic tracking-[0.12em] text-white uppercase sm:text-[11px]">
+              ALERTA N{hud.pursuit.escalationLevel}
             </span>
-            <span className="hud-display whitespace-nowrap text-base font-bold italic tracking-wider text-white sm:text-lg">
+            <span className="hud-mono text-[10px] font-semibold text-slate-200">
+              {hud.pursuit.activeUnits} patr. · {hud.pursuit.takedowns} der.
+            </span>
+            {hud.pursuit.underFire && (
+              <span className="rounded-full bg-[#FF2A4B]/90 px-1.5 py-0.5 text-[9px] font-black tracking-wider text-white uppercase">
+                FUEGO
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Top row: minimal title/progress left, angular speed/RPM/health/timer right */}
+      <div className="flex items-start justify-between gap-4">
+        {/* Top-left: position + progress + compact translucent functional buttons */}
+        <div className="flex flex-col gap-1.5">
+          <div className="flex flex-wrap items-center gap-2 sm:gap-2.5">
+            <span className="liquid-glass-hud hud-display flex items-baseline rounded-lg !border-orange-400/50 px-2 py-0.5 text-base font-black italic text-white sm:text-lg">
+              <span className="text-orange-400">{hud.race.playerPosition}</span>
+              <span className="ml-0.5 text-xs font-semibold text-slate-300">/{hud.race.totalRacers}</span>
+            </span>
+            <span className="hud-display whitespace-nowrap text-sm font-bold italic tracking-wider text-white drop-shadow-[0_1px_4px_rgba(0,0,0,0.75)] sm:text-base">
               STREET PURSUIT
             </span>
-            <span className="text-xs text-slate-400" aria-hidden="true">
-              ·
+            <span className="hud-mono whitespace-nowrap text-[11px] font-medium text-slate-200 drop-shadow-[0_1px_3px_rgba(0,0,0,0.8)]">
+              {progressPct}% · {hud.distanceMeters}/{hud.totalLengthMeters}m
             </span>
-            <span className="hud-mono whitespace-nowrap text-xs text-slate-200">
-              {progressPct}% ({hud.distanceMeters} / {hud.totalLengthMeters} m)
-            </span>
-            <span className="hidden rounded border border-white/15 bg-[#0b101b]/80 px-1.5 py-0.5 text-[10px] font-bold tracking-wider text-slate-300 sm:inline">
+            <span className="liquid-glass-hud hidden rounded px-1.5 py-0.5 text-[9px] font-bold tracking-wider text-slate-200 sm:inline">
               {DIFFICULTY_LABELS[hud.difficulty]}
             </span>
           </div>
@@ -105,7 +148,7 @@ export function GameHud({
             <button
               type="button"
               onClick={onReturnToMenu}
-              className="flex items-center gap-1.5 whitespace-nowrap rounded-md border border-white/15 bg-[#0b101b]/88 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-white/35 hover:text-white"
+              className="liquid-glass-hud flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1 text-[11px] font-medium text-slate-100 transition-colors hover:!border-white/35 hover:text-white"
               title="Volver al menú principal"
             >
               <Home className="h-3.5 w-3.5" />
@@ -114,7 +157,7 @@ export function GameHud({
             <button
               type="button"
               onClick={onReset}
-              className="flex items-center gap-1.5 whitespace-nowrap rounded-md border border-white/15 bg-[#0b101b]/88 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-white/35 hover:text-white"
+              className="liquid-glass-hud flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1 text-[11px] font-medium text-slate-100 transition-colors hover:!border-white/35 hover:text-white"
             >
               <RotateCcw className="h-3.5 w-3.5" />
               Reiniciar
@@ -122,7 +165,7 @@ export function GameHud({
             <button
               type="button"
               onClick={onCycleQuality}
-              className="flex items-center gap-1.5 whitespace-nowrap rounded-md border border-white/15 bg-[#0b101b]/72 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-white/35 hover:text-white"
+              className="liquid-glass-hud flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1 text-[11px] font-medium text-slate-100 transition-colors hover:!border-white/35 hover:text-white"
               title="Cambiar calidad gráfica"
             >
               <SlidersHorizontal className="h-3.5 w-3.5" />
@@ -131,10 +174,10 @@ export function GameHud({
             <button
               type="button"
               onClick={onToggleTelemetry}
-              className={`flex items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1 text-[11px] font-medium ${
+              className={`liquid-glass-hud flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors ${
                 showTelemetry
-                  ? 'border-sky-400/70 bg-sky-500/25 text-sky-100'
-                  : 'border-white/15 bg-[#0b101b]/72 text-slate-200 hover:border-white/35 hover:text-white'
+                  ? '!border-sky-400/75 !bg-sky-500/25 text-sky-100'
+                  : 'text-slate-100 hover:!border-white/35 hover:text-white'
               }`}
               title="Mostrar telemetría de física (tecla T)"
             >
@@ -146,10 +189,10 @@ export function GameHud({
               onClick={onToggleAudio}
               aria-label={hud.audioEnabled ? 'Silenciar motor' : 'Activar audio del motor'}
               aria-pressed={hud.audioEnabled}
-              className={`flex items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1 text-[11px] font-medium ${
+              className={`liquid-glass-hud flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors ${
                 hud.audioEnabled
-                  ? 'border-sky-400/60 bg-sky-500/20 text-sky-100'
-                  : 'border-white/15 bg-[#0b101b]/72 text-slate-300 hover:border-white/35 hover:text-white'
+                  ? '!border-sky-400/60 !bg-sky-500/20 text-sky-100'
+                  : 'text-slate-200 hover:!border-white/35 hover:text-white'
               }`}
               title="Audio del motor (tecla M)"
             >
@@ -161,37 +204,11 @@ export function GameHud({
               Audio
             </button>
           </div>
-
-          {/* Dynamic Police Pursuit Alert Banner (active inside the race) */}
-          {hud.pursuit.active && !hud.finished && (
-            <div
-              className={`mt-1 flex flex-wrap items-center gap-2 rounded-md border bg-[#0b101b]/90 px-3 py-1.5 shadow-lg ${
-                hud.pursuit.sirenPhase < 0.5 ? 'border-[#FF2A4B]/75' : 'border-[#3B82F6]/75'
-              }`}
-            >
-              <AlertTriangle
-                className={`h-3.5 w-3.5 shrink-0 ${
-                  hud.pursuit.sirenPhase < 0.5 ? 'text-[#FF2A4B]' : 'text-[#3B82F6]'
-                }`}
-              />
-              <span className="hud-display text-[11px] font-black italic tracking-[0.12em] text-white uppercase sm:text-xs">
-                ¡PERSECUCIÓN POLICIAL! - NIVEL DE ALERTA {hud.pursuit.escalationLevel}
-              </span>
-              <span className="hud-mono text-[10px] font-semibold text-slate-300">
-                · {hud.pursuit.activeUnits} patrullas · {hud.pursuit.takedowns} derribos
-              </span>
-              {hud.pursuit.underFire && (
-                <span className="rounded bg-[#FF2A4B] px-1.5 py-0.5 text-[9px] font-black tracking-wider text-white uppercase">
-                  BAJO FUEGO
-                </span>
-              )}
-            </div>
-          )}
         </div>
 
-        {/* Top-right: timer + angular diagonal KM/H + RPM arc + Gear */}
+        {/* Top-right: timer + angular diagonal KM/H + RPM arc + Gear + Vehicle Health Bar */}
         <div className="flex flex-col items-end">
-          <div className="hud-mono text-xs font-semibold tracking-wider text-slate-200 sm:text-sm">
+          <div className="hud-mono text-xs font-semibold tracking-wider text-slate-100 drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)] sm:text-sm">
             {formatTime(hud.elapsedTimeSec)}
           </div>
           <div className="relative mt-0.5 flex items-baseline gap-2 pr-1">
@@ -228,18 +245,28 @@ export function GameHud({
               <span className="hud-display text-4xl font-bold italic leading-none tracking-tight text-white sm:text-5xl">
                 {hud.speedKmh}
               </span>
-              <span className="hud-display text-[10px] font-semibold tracking-[0.18em] text-slate-300">
+              <span className="hud-display text-[10px] font-semibold tracking-[0.18em] text-slate-200 drop-shadow-[0_1px_3px_rgba(0,0,0,0.85)]">
                 KM/H{hud.physics.isDrifting ? ' · DRIFT' : ''}
               </span>
-              {hud.damagePct >= 20 && !hud.isDestroyed && (
-                <span
-                  className={`hud-mono mt-0.5 text-[10px] font-bold tracking-wider ${
-                    hud.damagePct >= 70 ? 'text-red-400' : 'text-amber-400'
-                  }`}
-                >
-                  DAÑO {hud.damagePct}%
-                </span>
-              )}
+            </div>
+          </div>
+
+          {/* Compact Vehicle Health Bar (reuses existing damagePct) */}
+          <div
+            className="liquid-glass-hud mt-1.5 w-[132px] rounded-lg px-2 py-1 sm:w-[148px]"
+            aria-label={`Salud del vehículo: ${healthPct}%`}
+          >
+            <div className="flex items-center justify-between text-[9px] font-bold tracking-wider uppercase">
+              <span className="text-slate-300">{hud.isDestroyed ? 'ESTADO' : 'SALUD'}</span>
+              <span className={`hud-mono ${healthTextClass}`}>
+                {hud.isDestroyed ? 'DESTRUIDO' : `${healthPct}%`}
+              </span>
+            </div>
+            <div className="mt-0.5 h-1.5 w-full overflow-hidden rounded-full bg-white/12">
+              <div
+                className={`h-full rounded-full transition-[width,background-color] duration-200 ${healthBarClass}`}
+                style={{ width: `${healthPct}%` }}
+              />
             </div>
           </div>
         </div>
@@ -247,7 +274,7 @@ export function GameHud({
 
       {/* Collapsible Physics Telemetry Panel (stays tucked top-left when open so center remains clear) */}
       {showTelemetry && (
-        <div className="pointer-events-auto absolute left-4 top-[78px] w-[268px] max-w-[calc(100vw-32px)] rounded-lg border border-white/15 bg-[#0b101b]/88 p-3 text-slate-200 shadow-xl">
+        <div className="liquid-glass-strong pointer-events-auto absolute left-4 top-[78px] w-[268px] max-w-[calc(100vw-32px)] rounded-xl p-3 text-slate-200">
           <div className="mb-2 flex items-center justify-between border-b border-white/10 pb-1.5 text-[11px] font-semibold text-white">
             <span>Telemetría de Física</span>
             <span className="hud-mono text-slate-400">
@@ -337,6 +364,37 @@ export function GameHud({
             />
           </div>
 
+          {hud.perf && (
+            <div className="mt-2 space-y-0.5 border-t border-white/10 pt-1.5 hud-mono text-[10px] text-slate-300">
+              <div className="flex justify-between">
+                <span className="text-slate-400">Frame / Máx</span>
+                <span>{hud.perf.frameMs}ms / {hud.perf.maxFrameMs}ms</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-400">1% Low FPS</span>
+                <span>{hud.perf.onePercentLowFps}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-400">Física / AI</span>
+                <span>{hud.perf.physicsMs}ms ({hud.perf.physicsSubsteps}x) · {hud.perf.aiMs}ms</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-400">Draws / Tris</span>
+                <span>{hud.perf.drawCalls} · {Math.round(hud.perf.triangles / 1000)}k</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-400">Geo / Entidades</span>
+                <span>{hud.perf.geometries} · {hud.perf.activeEntities}</span>
+              </div>
+              {hud.perf.gpuMs !== null && (
+                <div className="flex justify-between">
+                  <span className="text-slate-400">GPU</span>
+                  <span>{hud.perf.gpuMs}ms</span>
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="mt-2 flex items-center justify-between border-t border-white/10 pt-1.5 text-[10px] text-slate-400">
             <span>Motor: {hud.engineAudioState}</span>
             <span>H/L · M · R · T</span>
@@ -358,8 +416,8 @@ export function GameHud({
       {/* Overturned / Destroyed vehicle recovery prompt */}
       {(hud.isDestroyed || hud.isOverturned) && !hud.finished && (
         <div
-          className={`pointer-events-auto fixed left-1/2 top-1/2 z-30 -translate-x-1/2 -translate-y-1/2 rounded-xl border bg-[#0b101b]/95 px-7 py-5 text-center shadow-2xl ${
-            hud.isDestroyed ? 'border-red-500/80' : 'border-orange-400/70'
+          className={`liquid-glass-strong pointer-events-auto fixed left-1/2 top-1/2 z-30 -translate-x-1/2 -translate-y-1/2 rounded-2xl border px-7 py-5 text-center ${
+            hud.isDestroyed ? '!border-red-500/80' : '!border-orange-400/70'
           }`}
         >
           <div
@@ -438,7 +496,7 @@ export function GameHud({
 
       {/* Point B Competitive Race + Pursuit Finish Screen */}
       {hud.finished && (
-        <div className="pointer-events-auto fixed left-1/2 top-1/2 z-30 w-[92vw] max-w-md -translate-x-1/2 -translate-y-1/2 rounded-xl border border-amber-400/60 bg-[#0b101b]/96 px-6 py-5 text-center shadow-2xl">
+        <div className="liquid-glass-strong pointer-events-auto fixed left-1/2 top-1/2 z-30 w-[92vw] max-w-md -translate-x-1/2 -translate-y-1/2 rounded-2xl !border-amber-400/60 px-6 py-5 text-center">
           <div className="hud-display text-xs font-bold tracking-[0.22em] text-amber-400">
             CARRERA FINALIZADA · P{hud.race.playerPosition} / {hud.race.totalRacers}
           </div>
