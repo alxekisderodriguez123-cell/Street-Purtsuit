@@ -1,3 +1,8 @@
+import {
+  evaluateObstacleAvoidance,
+  type AvoidanceDecision,
+  type ObstacleSnapshot,
+} from '../ai/ObstacleAvoidance';
 import type { DriverPersonality, RaceDifficulty, VehicleInput, VehiclePhysicsState } from '../types';
 import type { TrackLayout } from '../world/TrackLayout';
 import {
@@ -7,15 +12,7 @@ import {
   type PersonalityParams,
 } from './RaceConfig';
 
-export interface RacerNeighborSnapshot {
-  readonly id: string;
-  readonly x: number;
-  readonly z: number;
-  readonly distanceAlong: number;
-  readonly lateralOffset: number;
-  readonly speed: number;
-  readonly isOncoming?: boolean;
-}
+export interface RacerNeighborSnapshot extends ObstacleSnapshot {}
 
 function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
@@ -28,14 +25,15 @@ function wrapAngle(rad: number): number {
   return a;
 }
 
+const PERCEPTION_INTERVAL_SEC = 0.045; // ~22 Hz perception for smooth mobile performance
+
 /**
- * Phase 11 Competitive Autonomous CPU Racing Driver.
- * Driven strictly by real TrackLayout spline geometry, curvature, and VehiclePhysics:
+ * Competitive Autonomous CPU Racing Driver with predictive obstacle avoidance.
+ * Driven strictly by real TrackLayout spline geometry, VehiclePhysics & local corridor planning:
  * - Outside -> Apex -> Outside racing line optimization weighted by `racingLinePrecision`
- * - Predictive multi-point corner braking & trail-braking tuned by `brakingResponse` & `corneringSpeed`
- * - Reaction-time filtered steering/throttle decisions (`reactionTime`, `steeringResponse`, `acceleration`)
- * - Active overtaking, slipstream closing & defensive inside-line coverage (`overtakingAggressiveness`)
- * - Two-way traffic & police avoidance (`collisionAvoidance`) & spin/stuck recovery (`recoveryBehavior`)
+ * - Predictive multi-point corner braking & trail-braking
+ * - Dimension- & velocity-aware multi-lane corridor avoidance (zero blind zigzagging)
+ * - Smooth braking when boxed in, safe overtaking & smooth line recovery
  * - Zero speed hacks, zero rail snapping, zero teleportation.
  */
 export class CpuDriver {
@@ -47,13 +45,22 @@ export class CpuDriver {
 
   private activeLaneOffsetM = 0;
   private targetLaneOffsetM = 0;
-  private laneCommitTimer = 0;
+  private laneHoldTimer = 0;
+  private perceptionTimer = 0;
   private smoothedSteer = 0;
   private smoothedTargetSpeed = 0;
   private recoveryTimer = 0;
   private stuckTimer = 0;
   private reverseEscapeTimer = 0;
   private variationPhase = 0;
+  private readonly cachedAvoidance: AvoidanceDecision = {
+    recommendedLaneOffsetM: 0,
+    speedCapMs: 80,
+    riskLevel: 0,
+    blockedEscape: false,
+    immediateSteerBias: 0,
+    hasImmediateObstacle: false,
+  };
 
   // Reusable output object (zero per-frame GC allocation)
   private readonly outInput: VehicleInput = { steer: 0, throttle: 0, brake: 0, handbrake: 0 };
@@ -74,17 +81,26 @@ export class CpuDriver {
     }
     this.paceSeedOffset = ((Math.abs(hash) % 100) / 100 - 0.5) * 0.025;
     this.variationPhase = (Math.abs(hash) % 62) * 0.1;
+    // Stagger initial perception frames across rivals so AI spikes never land on the same tick
+    this.perceptionTimer = (Math.abs(hash) % 4) * 0.011;
   }
 
   public reset(): void {
     this.activeLaneOffsetM = 0;
     this.targetLaneOffsetM = 0;
-    this.laneCommitTimer = 0;
+    this.laneHoldTimer = 0;
+    this.perceptionTimer = 0;
     this.smoothedSteer = 0;
     this.smoothedTargetSpeed = 0;
     this.recoveryTimer = 0;
     this.stuckTimer = 0;
     this.reverseEscapeTimer = 0;
+    this.cachedAvoidance.recommendedLaneOffsetM = 0;
+    this.cachedAvoidance.speedCapMs = 80;
+    this.cachedAvoidance.riskLevel = 0;
+    this.cachedAvoidance.blockedEscape = false;
+    this.cachedAvoidance.immediateSteerBias = 0;
+    this.cachedAvoidance.hasImmediateObstacle = false;
     this.outInput.steer = 0;
     this.outInput.throttle = 0;
     this.outInput.brake = 0;
@@ -97,8 +113,10 @@ export class CpuDriver {
     track: TrackLayout,
     trackHint: { idx: number },
     maxForwardSpeedMs: number,
-    neighbors: readonly RacerNeighborSnapshot[],
-    myDistanceAlong: number
+    obstacles: readonly ObstacleSnapshot[],
+    myDistanceAlong: number,
+    myHalfWidth = 1.02,
+    myHalfLength = 2.30
   ): VehicleInput {
     const safeDt = Math.min(0.05, Math.max(0.001, dt));
     const p = this.personality;
@@ -106,13 +124,13 @@ export class CpuDriver {
     this.variationPhase += safeDt * 0.55;
 
     const progress = track.getProgressInfo(state.x, state.z, trackHint);
-    const maxSafeLat = Math.max(2.6, progress.halfWidth - 2.15);
+    const maxSafeLat = Math.max(2.6, progress.halfWidth - myHalfWidth - 1.25);
 
     // 0. Spin / barrier stuck detection & active unstick recovery (no teleport!)
     if (state.speed < 2.2 && this.recoveryTimer <= 0 && this.reverseEscapeTimer <= 0) {
       this.stuckTimer += safeDt;
       if (this.stuckTimer > 1.35) {
-        this.reverseEscapeTimer = 0.75;
+        this.reverseEscapeTimer = 0.72;
         this.stuckTimer = 0;
       }
     } else if (state.speed >= 3.5) {
@@ -124,19 +142,19 @@ export class CpuDriver {
       const centerTurn = clamp(progress.lateralOffset * 0.25, -0.8, 0.8);
       this.outInput.steer = centerTurn;
       this.outInput.throttle = 0;
-      this.outInput.brake = 0.75;
+      this.outInput.brake = 0.72;
       this.outInput.handbrake = 0;
       return this.outInput;
     }
 
-    if (state.activeCollision && state.impactSeverity > 0.28) {
-      this.recoveryTimer = Math.max(this.recoveryTimer, 0.38 * (1.25 - prm.recoveryBehavior * 0.4));
+    if (state.activeCollision && state.impactSeverity > 0.34) {
+      this.recoveryTimer = Math.max(this.recoveryTimer, 0.36 * (1.2 - prm.recoveryBehavior * 0.35));
     }
     if (this.recoveryTimer > 0) {
       this.recoveryTimer = Math.max(0, this.recoveryTimer - safeDt);
     }
 
-    // 1. Optimal geometric racing line from upcoming spline curvature (safe outside -> apex -> exit)
+    // 1. Optimal geometric racing line from upcoming spline curvature (outside -> apex -> exit)
     const speedMs = Math.max(0, state.speed);
     const nearCurvPt = track.getPointAtDistance(myDistanceAlong + clamp(18 + speedMs * 0.36, 18, 42));
     const farCurvPt = track.getPointAtDistance(myDistanceAlong + clamp(54 + speedMs * 0.9, 54, 105));
@@ -154,102 +172,94 @@ export class CpuDriver {
       this.baseLaneFrac * maxSafeLat * (1 - prm.racingLinePrecision) +
       idealLine * prm.racingLinePrecision;
 
-    // 2. Active overtaking, oncoming traffic dodging, side-by-side clearance & inside blocking
-    this.laneCommitTimer = Math.max(0, this.laneCommitTimer - safeDt);
-    let desiredLane = blendedBaseLine;
-    let speedLimitFactor = 1.0;
-    const effOvertakeAggro = clamp(prm.overtakingAggressiveness * p.overtakeAggression, 0.2, 1.0);
+    // 2. Predictive multi-lane obstacle perception (throttled ~22 Hz for Android efficiency)
+    this.perceptionTimer -= safeDt;
+    this.laneHoldTimer = Math.max(0, this.laneHoldTimer - safeDt);
+    if (this.perceptionTimer <= 0) {
+      this.perceptionTimer = PERCEPTION_INTERVAL_SEC;
 
-    if (this.laneCommitTimer <= 0) {
-      let blocker: RacerNeighborSnapshot | null = null;
-      let blockerGap = Infinity;
-      let sideDangerPush = 0;
-
-      for (let i = 0; i < neighbors.length; i++) {
-        const n = neighbors[i];
-        if (n.id === this.id) continue;
-        const alongGap = n.distanceAlong - myDistanceAlong;
-        const latDiff = n.lateralOffset - progress.lateralOffset;
-
-        // Maintain safe lateral breathing room alongside nearby vehicles
-        if (Math.abs(alongGap) < 7.5 && Math.abs(latDiff) < 3.6) {
-          const pushSign = latDiff >= 0 ? -1 : 1;
-          sideDangerPush += pushSign * (3.6 - Math.abs(latDiff)) * 0.85 * prm.collisionAvoidance;
-        }
-
-        // Look further ahead for oncoming traffic approaching at combined closing speed
-        const lookAhead = n.isOncoming ? 76 : p.minGapM + 24;
-        if (alongGap > 1.0 && alongGap < lookAhead) {
-          if (Math.abs(latDiff) < 3.5 && alongGap < blockerGap) {
-            blockerGap = alongGap;
-            blocker = n;
-          }
+      // Defensive shift when rival is close behind and road ahead is open
+      let desiredLine = blendedBaseLine;
+      let rearThreat = false;
+      for (let i = 0; i < obstacles.length; i++) {
+        const ob = obstacles[i];
+        if (ob.id === this.id || ob.kind !== 'racer') continue;
+        const behindGap = myDistanceAlong - ob.distanceAlong;
+        if (behindGap > 2.0 && behindGap < 18 && ob.speed > state.speed + 1.0) {
+          rearThreat = true;
+          break;
         }
       }
+      if (rearThreat) {
+        desiredLine = clamp(
+          desiredLine * (1 - p.defensiveShift * 0.38) + apexOffset * p.defensiveShift * 0.38,
+          -maxSafeLat * 0.74,
+          maxSafeLat * 0.74
+        );
+      }
 
-      if (blocker) {
-        const leftSpace = maxSafeLat + blocker.lateralOffset;
-        const rightSpace = maxSafeLat - blocker.lateralOffset;
-        // Prefer passing oncoming traffic on the right outgoing side when safe
-        const pickRight = blocker.isOncoming
-          ? rightSpace >= 3.2 || rightSpace >= leftSpace
-          : rightSpace >= leftSpace;
-        const passMargin = blocker.isOncoming ? 4.4 : 4.1;
-        const overtakeLat = pickRight
-          ? Math.min(maxSafeLat * 0.82, blocker.lateralOffset + passMargin)
-          : Math.max(-maxSafeLat * 0.82, blocker.lateralOffset - passMargin);
+      evaluateObstacleAvoidance(
+        {
+          selfId: this.id,
+          selfKind: 'racer',
+          x: state.x,
+          z: state.z,
+          yaw: state.yaw,
+          vx: state.vx,
+          vz: state.vz,
+          speedMs,
+          distanceAlong: myDistanceAlong,
+          lateralOffset: progress.lateralOffset,
+          halfWidth: myHalfWidth,
+          halfLength: myHalfLength,
+          maxSafeLat,
+          desiredLaneOffsetM: desiredLine,
+          currentLaneOffsetM: this.targetLaneOffsetM,
+          maxSpeedMs: maxForwardSpeedMs,
+          avoidanceStrength: clamp(prm.collisionAvoidance, 0.65, 1.0),
+          preferRightOnOncoming: true,
+          obstacles,
+          obstacleCount: obstacles.length,
+        },
+        this.cachedAvoidance
+      );
 
-        if (blocker.isOncoming || (Math.abs(overtakeLat - blocker.lateralOffset) > 2.55 && effOvertakeAggro > 0.28)) {
-          desiredLane = overtakeLat;
-          this.targetLaneOffsetM = desiredLane;
-          this.laneCommitTimer = blocker.isOncoming ? 0.65 : 0.95 + (1 - effOvertakeAggro) * 0.55;
-        } else if (blockerGap < p.minGapM * 0.82) {
-          speedLimitFactor = Math.min(
-            speedLimitFactor,
-            clamp((blocker.speed + 1.2) / Math.max(10, maxForwardSpeedMs), 0.35, 0.94)
-          );
+      const recLane = this.cachedAvoidance.recommendedLaneOffsetM;
+      // Commit to lane shift smoothly to prevent zigzag oscillation
+      if (
+        this.cachedAvoidance.riskLevel > 0.55 ||
+        this.laneHoldTimer <= 0 ||
+        Math.abs(recLane - this.targetLaneOffsetM) > 1.35
+      ) {
+        const prev = this.targetLaneOffsetM;
+        this.targetLaneOffsetM = recLane;
+        if (Math.abs(recLane - prev) > 1.5 && this.cachedAvoidance.riskLevel > 0.25) {
+          this.laneHoldTimer = 0.42;
         }
-      } else {
-        // Cover inside racing line defensively if rival is right behind & faster
-        let rearThreat = false;
-        for (let i = 0; i < neighbors.length; i++) {
-          const n = neighbors[i];
-          if (n.id === this.id) continue;
-          const behindGap = myDistanceAlong - n.distanceAlong;
-          if (behindGap > 1.5 && behindGap < 18 && n.speed > state.speed + 0.8) {
-            rearThreat = true;
-            break;
-          }
-        }
-        if (rearThreat) {
-          desiredLane = clamp(
-            desiredLane * (1 - p.defensiveShift * 0.4) + apexOffset * p.defensiveShift * 0.4,
-            -maxSafeLat * 0.72,
-            maxSafeLat * 0.72
-          );
-        }
-        this.targetLaneOffsetM = clamp(desiredLane + sideDangerPush, -maxSafeLat * 0.78, maxSafeLat * 0.78);
       }
     }
 
-    const reactionLambda = clamp(1 / Math.max(0.04, prm.reactionTime), 4.0, 22.0);
-    const laneLambda = Math.min(reactionLambda * 0.45, this.recoveryTimer > 0 ? 5.2 : 3.6);
-    const clampedTargetLat = clamp(this.targetLaneOffsetM, -maxSafeLat * 0.78, maxSafeLat * 0.78);
-    this.activeLaneOffsetM +=
-      (clampedTargetLat - this.activeLaneOffsetM) * Math.min(1, laneLambda * safeDt);
+    // Rate-limit lateral lane tracking (prevents harsh snaps & oscillation on mobile high speeds)
+    const reactionLambda = clamp(1 / Math.max(0.04, prm.reactionTime), 4.5, 20.0);
+    const avoidBoost = this.cachedAvoidance.riskLevel > 0.45 ? 1.45 : 1.0;
+    const laneLambda = Math.min(reactionLambda * 0.45, 3.8 * avoidBoost);
+    const maxLatRateMs = this.cachedAvoidance.riskLevel > 0.55 ? 7.8 : 5.4;
+    const rawLatStep = (this.targetLaneOffsetM - this.activeLaneOffsetM) * Math.min(1, laneLambda * safeDt);
+    const maxLatStep = maxLatRateMs * safeDt;
+    this.activeLaneOffsetM += clamp(rawLatStep, -maxLatStep, maxLatStep);
 
     // Barrier safety pull-in weighted by collisionAvoidance
-    const wallThreshold = maxSafeLat * (0.88 - (1 - prm.collisionAvoidance) * 0.08);
+    const wallThreshold = maxSafeLat * 0.92;
     if (Math.abs(progress.lateralOffset) > wallThreshold) {
       this.activeLaneOffsetM = clamp(
-        -Math.sign(progress.lateralOffset) * 1.4,
-        -maxSafeLat * 0.55,
-        maxSafeLat * 0.55
+        progress.lateralOffset > 0 ? Math.min(this.activeLaneOffsetM, maxSafeLat * 0.45) : Math.max(this.activeLaneOffsetM, -maxSafeLat * 0.45),
+        -maxSafeLat * 0.65,
+        maxSafeLat * 0.65
       );
     }
 
-    // 3. Lookahead pure-pursuit steering compensated for high-speed VehiclePhysics response curve
-    const lookaheadM = clamp(7.5 + speedMs * 0.22, 7.5, 20.5);
+    // 3. Lookahead pure-pursuit steering compensated for high-speed VehiclePhysics response
+    const lookaheadM = clamp(8.5 + speedMs * 0.24, 8.5, 22.0);
     const aimPt = track.getPointAtDistance(myDistanceAlong + lookaheadM);
     const targetX = aimPt.x + aimPt.nx * this.activeLaneOffsetM;
     const targetZ = aimPt.z + aimPt.nz * this.activeLaneOffsetM;
@@ -259,19 +269,23 @@ export class CpuDriver {
     const desiredYaw = Math.atan2(-toTargetX, -toTargetZ);
     const headingError = wrapAngle(desiredYaw - state.yaw);
 
-    // Countersteer ONLY during genuine heavy oversteer slides (>14 deg) so corner turn-in stays crisp
     const slipCompRad = (state.bodySlipAngleDeg * Math.PI) / 180;
     const counterSteer =
-      Math.abs(state.bodySlipAngleDeg) > 14
-        ? clamp(slipCompRad * 0.55 * prm.recoveryBehavior, -0.40, 0.40)
+      Math.abs(state.bodySlipAngleDeg) > 13
+        ? clamp(slipCompRad * 0.55 * prm.recoveryBehavior, -0.42, 0.42)
         : 0;
 
-    const linearSteer = clamp(-headingError * 4.6 + counterSteer, -1, 1);
-    const rawSteer = Math.sign(linearSteer) * Math.pow(Math.abs(linearSteer), 0.72);
-    const steerGain = prm.steeringResponse * p.steerSmooth;
-    this.smoothedSteer += (rawSteer - this.smoothedSteer) * Math.min(1, steerGain * safeDt);
+    const steerBias = this.cachedAvoidance.immediateSteerBias * 0.55;
+    const linearSteer = clamp(-headingError * 4.4 + counterSteer + steerBias, -1, 1);
+    const rawSteer = Math.sign(linearSteer) * Math.pow(Math.abs(linearSteer), 0.74);
 
-    // 4. Predictive multi-point braking & cornering speed profile calibrated to actual tire lateral G
+    // Smooth steering with explicit rate limit to prevent jitter / zigzagging
+    const steerGain = prm.steeringResponse * p.steerSmooth;
+    const desiredSteer = this.smoothedSteer + (rawSteer - this.smoothedSteer) * Math.min(1, steerGain * safeDt);
+    const maxSteerDelta = (this.cachedAvoidance.riskLevel > 0.6 ? 4.8 : 3.4) * safeDt;
+    this.smoothedSteer += clamp(desiredSteer - this.smoothedSteer, -maxSteerDelta, maxSteerDelta);
+
+    // 4. Predictive multi-point braking & cornering speed profile
     let maxCurvAhead = 0;
     let peakCurvDist = 100;
     const brakeLookDist = clamp(24 + (speedMs * speedMs) / (17.5 * prm.brakingResponse), 24, 145);
@@ -291,7 +305,6 @@ export class CpuDriver {
         ? Math.sqrt(effectiveCornerG / Math.max(0.0013, maxCurvAhead))
         : maxForwardSpeedMs;
 
-    // Decelerate progressively earlier so high-speed entries hit apex cleanly without understeering
     const brakeMargin = clamp(peakCurvDist / Math.max(22, brakeLookDist), 0.18, 1.0);
     const safeCornerSpeed =
       rawCornerLimit < maxForwardSpeedMs
@@ -301,17 +314,22 @@ export class CpuDriver {
     // Subtle organic variation (+/- 1.5%) without rubberbanding or speed cheating
     const dynamicVariation = 1 + this.paceSeedOffset + Math.sin(this.variationPhase) * 0.012;
     const topPaceSpeed = clamp(
-      maxForwardSpeedMs * prm.targetSpeed * p.paceMultiplier * dynamicVariation * speedLimitFactor,
+      maxForwardSpeedMs * prm.targetSpeed * p.paceMultiplier * dynamicVariation,
       14,
       maxForwardSpeedMs
     );
 
-    const rawTargetSpeed = Math.min(topPaceSpeed, safeCornerSpeed);
+    const avoidanceSpeedCap = this.cachedAvoidance.speedCapMs;
+    const rawTargetSpeed = Math.min(topPaceSpeed, safeCornerSpeed, avoidanceSpeedCap);
     if (this.smoothedTargetSpeed <= 1) {
       this.smoothedTargetSpeed = rawTargetSpeed;
     } else {
+      // React faster when decelerating for an obstacle than when accelerating back up
+      const speedLambda = rawTargetSpeed < this.smoothedTargetSpeed
+        ? Math.max(reactionLambda, 10.5)
+        : reactionLambda * 0.7;
       this.smoothedTargetSpeed +=
-        (rawTargetSpeed - this.smoothedTargetSpeed) * Math.min(1, reactionLambda * 0.7 * safeDt);
+        (rawTargetSpeed - this.smoothedTargetSpeed) * Math.min(1, speedLambda * safeDt);
     }
 
     let targetSpeedMs = this.smoothedTargetSpeed;
@@ -321,7 +339,7 @@ export class CpuDriver {
     if (this.recoveryTimer > 0) {
       targetSpeedMs *= 0.65 + prm.recoveryBehavior * 0.18;
     }
-    if (Math.abs(headingError) > 0.38) {
+    if (Math.abs(headingError) > 0.40) {
       targetSpeedMs = Math.min(targetSpeedMs, 22);
     }
 
@@ -331,12 +349,12 @@ export class CpuDriver {
     if (speedDiff > 0.9) {
       throttle = clamp((speedDiff / 7.0) * prm.acceleration, 0.38, 1.0);
     } else if (speedDiff > -1.0) {
-      throttle = 0.28 * prm.acceleration;
+      throttle = this.cachedAvoidance.riskLevel > 0.5 ? 0.05 : 0.28 * prm.acceleration;
     } else {
-      brake = clamp((-speedDiff - 0.4) / (7.5 / prm.brakingResponse), 0.18, 0.98);
+      const hardBrakeBoost = this.cachedAvoidance.blockedEscape || this.cachedAvoidance.riskLevel > 0.7 ? 1.25 : 1.0;
+      brake = clamp(((-speedDiff - 0.35) / (7.2 / prm.brakingResponse)) * hardBrakeBoost, 0.18, 1.0);
     }
 
-    // Controlled slide modulation
     if (Math.abs(state.bodySlipAngleDeg) > 15) {
       throttle *= 0.28 + prm.recoveryBehavior * 0.25;
       brake = Math.max(brake, 0.22);

@@ -1,3 +1,4 @@
+import type { ObstacleSnapshot } from '../ai/ObstacleAvoidance';
 import { VehiclePhysics } from '../physics/VehiclePhysics';
 import type { RacerEntity } from '../racing/RaceManager';
 import type {
@@ -121,6 +122,7 @@ export class PursuitManager {
     racers: readonly RacerEntity[],
     raceElapsedSec: number,
     occupiedPositions: ReadonlyArray<{ x: number; z: number }>,
+    obstacles: readonly ObstacleSnapshot[] = [],
     muzzleWorldResolver?: (unitId: string) => { x: number; y: number; z: number } | null
   ): void {
     const safeDt = Math.min(0.05, Math.max(0.0001, dt));
@@ -200,7 +202,10 @@ export class PursuitManager {
         policeState: u.physics.state,
         policeDistAlong: u.distanceAlong,
         policeLatOffset: u.lateralOffset,
+        policeHalfWidth: u.spec.collision.halfWidthM,
+        policeHalfLength: u.spec.collision.halfLengthM,
         maxSpeedMs: u.spec.physics.maxForwardSpeedMs,
+        targetId: target.id,
         targetState: ts,
         targetDistAlong: target.distanceAlong,
         targetLatOffset: target.lateralOffset,
@@ -209,6 +214,7 @@ export class PursuitManager {
         tier,
         difficultyMult: diffMult,
         flankSign: u.flankSign,
+        obstacles,
       });
 
       u.aiState = stepRes.aiState;
@@ -287,8 +293,7 @@ export class PursuitManager {
       const isDown =
         us.isDestroyed ||
         us.isOverturned ||
-        us.rollCount >= 1 ||
-        Math.abs(us.rollAngle) > 1.05;
+        (Math.cos(us.rollAngle) < 0.25 && us.speed < 4.5 && us.bounceY < 0.08);
 
       if (isDown && !u.wrecked) {
         u.wrecked = true;

@@ -165,9 +165,8 @@ export class TrafficManager {
         !u.crashed &&
         (ps.isOverturned ||
           ps.isDestroyed ||
-          Math.abs(ps.rollAngle) > 0.36 ||
-          ps.damage > 22 ||
-          ps.collisionCount > 0)
+          Math.cos(ps.rollAngle) < 0.45 ||
+          ps.damage >= 55)
       ) {
         u.crashed = true;
         u.wreckTimerSec = 0;

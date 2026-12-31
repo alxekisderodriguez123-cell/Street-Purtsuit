@@ -247,9 +247,20 @@ export class VehiclePhysics {
   }
 
   /**
-   * Applies bidirectional vehicle-to-vehicle impact force, yaw spin deflection,
-   * lateral roll torque, rollover angular velocity, and progressive structural damage.
-   * Respects vehicle CG height & track width so sports cars AND heavy SUVs can be physically overturned!
+   * Computes consistent chassis roll inertia from track width and CG height.
+   */
+  private getRollInertia(): number {
+    const cfg = this.config;
+    return Math.max(
+      420,
+      cfg.mass * (cfg.trackWidth * cfg.trackWidth * 0.25 + cfg.cgHeight * cfg.cgHeight) * 0.56
+    );
+  }
+
+  /**
+   * Applies bidirectional rigid-body vehicle-to-vehicle impulse, contact-arm yaw torque,
+   * suspension roll/pitch excitation, progressive damage, and physically gated rollover torque.
+   * Minor/low-speed collisions keep vehicles upright and drivable.
    */
   public applyCombatImpact(
     impulseWorldX: number,
@@ -264,7 +275,7 @@ export class VehiclePhysics {
   ): void {
     const s = this.state;
     const cfg = this.config;
-    const mass = Math.max(600, cfg.mass);
+    const mass = Math.max(250, cfg.mass);
     const invMass = 1 / mass;
 
     s.vx += impulseWorldX * invMass;
@@ -280,22 +291,27 @@ export class VehiclePhysics {
     const rightHit = rightX * normalFromOtherX + rightZ * normalFromOtherZ;
     const fwdHit = fwdX * normalFromOtherX + fwdZ * normalFromOtherZ;
 
-    // Contact arm offset induces realistic PIT-maneuver / T-bone yaw spin
+    // Impulse decomposition in vehicle local frame (frontal / rear / lateral)
+    const impLat = impulseWorldX * rightX + impulseWorldZ * rightZ;
+    const impLong = impulseWorldX * fwdX + impulseWorldZ * fwdZ;
+
+    // True contact-arm torque: tau_y = -(r x J)_y around world +Y (matching yaw convention: fwd = (-sin, -cos))
     const armX = contactX - s.x;
     const armZ = contactZ - s.z;
-    const crossTorque = armX * impulseWorldZ - armZ * impulseWorldX;
-    const massRatio = clamp(otherMassKg / mass, 0.55, 2.2);
-    const severity = clamp(closingSpeed / 24, 0, 1);
+    const rawTorqueY = armZ * impulseWorldX - armX * impulseWorldZ;
+    const yawInertia = Math.max(450, cfg.yawInertia);
+    const yawSpinKick = clamp((rawTorqueY / yawInertia) * 0.85, -2.4, 2.4);
+    s.yawRate = clamp(s.yawRate + yawSpinKick, -3.2, 3.2);
 
-    const yawSpinKick = clamp(
-      (crossTorque / Math.max(900, cfg.yawInertia)) * 0.85 +
-        -rightHit * clamp(closingSpeed * 0.085 * massRatio, 0, 2.2),
-      -3.4,
-      3.4
-    );
-    s.yawRate = clamp(s.yawRate + yawSpinKick, -3.5, 3.5);
-    s.rollVel += rightHit * clamp(closingSpeed * 0.14 * massRatio, -1.6, 1.6);
-    s.pitchVel += fwdHit * clamp(closingSpeed * 0.09 * massRatio, -1.1, 1.1);
+    const massRatio = clamp(otherMassKg / mass, 0.35, 2.2);
+    const severity = clamp(closingSpeed / 26, 0, 1);
+
+    // Suspension pitch & roll respond smoothly to actual impact impulse direction
+    const rollInertia = this.getRollInertia();
+    const rollImpulseSuspension = clamp((impLat * cfg.cgHeight) / (rollInertia * 1.45), -1.35, 1.35);
+    const pitchImpulseSuspension = clamp((impLong * cfg.cgHeight) / (yawInertia * 1.25), -0.95, 0.95);
+    s.rollVel = clamp(s.rollVel + rollImpulseSuspension, -2.6, 2.6);
+    s.pitchVel = clamp(s.pitchVel + pitchImpulseSuspension, -2.0, 2.0);
 
     s.activeCollision = true;
     s.impactPosX = contactX;
@@ -303,47 +319,60 @@ export class VehiclePhysics {
     s.impactNormalX = normalFromOtherX;
     s.impactNormalZ = normalFromOtherZ;
     s.impactSeverity = Math.max(s.impactSeverity, severity);
-    s.impactShake = Math.max(s.impactShake, clamp(severity * 0.9, 0.12, 1.0));
+    s.impactShake = Math.max(s.impactShake, clamp(severity * 0.82, 0.06, 0.95));
     s.lastImpactSpeed = Math.max(s.lastImpactSpeed, closingSpeed);
-    s.lastCollisionForce = closingSpeed * mass * 0.1;
+    s.lastCollisionForce = Math.hypot(impulseWorldX, impulseWorldZ) * 0.05;
     s.lastImpactSource = 'obstacle';
-    if (s.collisionCooldown <= 0 && closingSpeed > 1.8) {
+    if (s.collisionCooldown <= 0 && closingSpeed > 2.2) {
       s.collisionCount += 1;
-      s.collisionCooldown = 0.30;
+      s.collisionCooldown = 0.32;
     }
 
-    if (closingSpeed > 5.5) {
+    // Only meaningful high-speed impacts cause temporary stability loss
+    if (closingSpeed > 9.0) {
       s.stabilityLossTimer = Math.max(
         s.stabilityLossTimer,
-        clamp(severity * 0.72 * massRatio, 0.16, 0.85)
+        clamp(((closingSpeed - 8.0) / 22) * 0.58 * massRatio, 0.10, 0.62)
       );
     }
 
-    // Progressive chassis damage scaled by relative momentum
-    if (closingSpeed > 2.8) {
-      const dmg = Math.pow(severity, 1.2) * 32 * massRatio * (isHeavyRam ? 1.32 : 1.0);
+    // Progressive chassis damage: minor bumps stay light so cars remain mobile
+    if (closingSpeed > 3.8) {
+      const dmgNorm = clamp((closingSpeed - 3.5) / 24, 0, 1);
+      const dmg = Math.pow(dmgNorm, 1.35) * 28 * massRatio * (isHeavyRam ? 1.25 : 1.0);
       s.damage = clamp(s.damage + dmg, 0, 100);
+      this.refreshDamageStage();
+    } else if (closingSpeed > 2.0) {
+      s.damage = clamp(s.damage + 0.6 * massRatio, 0, 100);
       this.refreshDamageStage();
     }
 
-    // Rollover torque scales with (cgHeight / trackWidth) & lateral impact component
-    // High-CG SUVs tip more dramatically on hard lateral T-bones; low coupes flip on high-energy slams!
+    // Physically gated rollover torque using Static Stability Factor (SSF = trackWidth / (2 * cgHeight))
+    // Low sports cars resist rolling strongly; tall SUVs/trucks & severe high-speed lateral slams can roll!
     const lateralMag = Math.abs(rightHit);
-    const cgLever = clamp((cfg.cgHeight / Math.max(1.2, cfg.trackWidth)) * 2.9, 0.78, 1.48);
-    const effectiveRollEnergy = closingSpeed * (0.45 + 0.82 * lateralMag) * massRatio * cgLever * (isHeavyRam ? 1.18 : 1.0);
-    const tipThreshold = 13.8;
+    const ssf = clamp(cfg.trackWidth / Math.max(0.6, 2 * cfg.cgHeight), 0.72, 2.2);
+    const rollThresholdSpeed = (14.5 + ssf * 4.8) / Math.max(0.65, Math.min(1.55, massRatio));
+    const lateralImpactSpeed = closingSpeed * (0.28 + 0.92 * lateralMag);
+    const angularMomentumFactor = Math.abs(impLat * cfg.cgHeight) / rollInertia;
 
-    if (effectiveRollEnergy > tipThreshold) {
-      const rollSign = rightHit !== 0 ? Math.sign(rightHit) : 1;
-      const excess = (effectiveRollEnergy - tipThreshold) / 8.8;
-      const rollImpulse = clamp((4.2 + excess * 6.4) * (0.65 + 0.35 * lateralMag), 2.8, 12.2);
-      s.rolloverVel += rollSign * rollImpulse;
-      s.pitchFlipVel += fwdHit * clamp(excess * 1.9, -2.4, 2.4);
-      s.bounceVelY = Math.max(s.bounceVelY, clamp(1.3 + excess * 2.2, 0.6, 4.2));
-    } else if (closingSpeed > 8.5 && lateralMag > 0.25) {
-      const rollSign = rightHit !== 0 ? Math.sign(rightHit) : 1;
-      s.rolloverVel += rollSign * clamp(severity * 1.75 * massRatio, 0.25, 1.55);
-      s.bounceVelY = Math.max(s.bounceVelY, clamp(severity * 0.9, 0, 1.0));
+    if (
+      (lateralImpactSpeed > rollThresholdSpeed && closingSpeed > 13.5 && lateralMag > 0.40) ||
+      (angularMomentumFactor > 2.4 && lateralMag > 0.35 && closingSpeed > 12.0)
+    ) {
+      const rollSign = impLat !== 0 ? Math.sign(impLat) : rightHit >= 0 ? 1 : -1;
+      const excess = Math.max(0, (lateralImpactSpeed - rollThresholdSpeed) / 9.5);
+      const physicalRollKick = clamp(
+        (angularMomentumFactor * 1.15 + excess * 2.4) * (isHeavyRam ? 1.12 : 1.0),
+        2.6,
+        9.4
+      );
+      s.rolloverVel += rollSign * physicalRollKick;
+      s.pitchFlipVel += fwdHit * clamp(excess * 0.9, -1.6, 1.6);
+      s.bounceVelY = Math.max(s.bounceVelY, clamp(0.85 + excess * 1.45, 0.5, 3.2));
+    } else if (closingSpeed > 14.0 && lateralMag > 0.55 && Math.abs(s.rolloverVel) > 0.2) {
+      // Only reinforce an existing tip if already severely destabilized
+      const rollSign = impLat !== 0 ? Math.sign(impLat) : rightHit >= 0 ? 1 : -1;
+      s.rolloverVel += rollSign * clamp(severity * 1.2 * massRatio, 0.2, 1.0);
     }
   }
 
@@ -508,12 +537,18 @@ export class VehiclePhysics {
     const downforce = cfg.aeroDownforceCoeff * speed * speed;
     const totalNormalLoad = totalWeight + downforce;
 
-    const driveAllowed = !s.isOverturned && !s.isDestroyed && Math.abs(s.rollAngle) < 0.72;
-    if (!driveAllowed) {
-      // Scraping friction while tipping or resting on side/roof
-      if (speed > 0.2) {
-        Fx -= Math.sign(vLong || 1) * totalWeight * 0.55;
+    // Uprightness uses cosine so a vehicle that completes a 360° roll and lands on its wheels can drive!
+    const uprightnessNow = Math.cos(s.rollAngle);
+    const isAirborne = s.bounceY > 0.14;
+    const driveAllowed = !s.isOverturned && !s.isDestroyed && uprightnessNow > 0.62 && !isAirborne;
+    if (s.isDestroyed || s.isOverturned || uprightnessNow <= 0.62) {
+      // Scraping friction while tipping or resting on side/roof (only when touching road)
+      if (s.bounceY < 0.08 && speed > 0.2) {
+        Fx -= Math.sign(vLong || 1) * totalWeight * 0.42;
       }
+    } else if (isAirborne) {
+      // Mid-air: preserve linear momentum (no phantom tire drive/brake force)
+      Fx = 0;
     } else if (s.reversing && vLong <= 0.5 && handbrake < 0.5) {
       if (brake > 0.01) {
         const revFactor = clamp(1 - Math.abs(vLong) / cfg.maxReverseSpeedMs, 0, 1);
@@ -546,25 +581,26 @@ export class VehiclePhysics {
       }
     }
 
-    if (handbrake > 0.01 && speed > 0.2) {
+    if (driveAllowed && handbrake > 0.01 && speed > 0.2) {
       Fx -= Math.sign(vLong || 1) * handbrake * cfg.handbrakeDragForce;
     }
 
     const dragForce = cfg.aeroDragCoeff * vLong * absVLong;
-    const rollRes =
-      cfg.rollingResistanceCoeff *
-      totalNormalLoad *
-      surface.rollingResistanceMultiplier *
-      Math.sign(vLong) *
-      clamp(absVLong / 0.8, 0, 1);
+    const rollRes = !isAirborne
+      ? cfg.rollingResistanceCoeff *
+        totalNormalLoad *
+        surface.rollingResistanceMultiplier *
+        Math.sign(vLong) *
+        clamp(absVLong / 0.8, 0, 1)
+      : 0;
     const engineBrake =
-      throttle < 0.05 && brake < 0.05 && handbrake < 0.05
+      driveAllowed && throttle < 0.05 && brake < 0.05 && handbrake < 0.05
         ? Math.sign(vLong) * cfg.engineBrakingForce * clamp(absVLong / 5, 0, 1)
         : 0;
 
     Fx -= dragForce + rollRes + engineBrake;
 
-    if (throttle < 0.02 && brake < 0.02 && speed < 0.16 && Math.abs(s.yawRate) < 0.05) {
+    if (!isAirborne && throttle < 0.02 && brake < 0.02 && speed < 0.16 && Math.abs(s.yawRate) < 0.05) {
       s.vx = 0;
       s.vz = 0;
       s.yawRate = 0;
@@ -663,9 +699,11 @@ export class VehiclePhysics {
       ? clamp((Math.abs(s.bodySlipAngleDeg) - 4.5) / 26 + handbrake * 0.35, 0, 1)
       : clamp(Math.max(0, Math.abs(s.bodySlipAngleDeg) - 7.5) / 22, 0, 0.3);
 
-    const effectiveFy = fyDynamic * dynamicBlend;
+    // Scale tire lateral forces by wheel-ground contact so airborne/flipped cars preserve momentum
+    const wheelGroundScale = isAirborne ? 0 : uprightnessNow <= 0.45 ? 0.1 : clamp((uprightnessNow - 0.45) / 0.4, 0.2, 1);
+    const effectiveFy = fyDynamic * dynamicBlend * wheelGroundScale;
     const driftKick =
-      handbrake > 0.2 && speed > 6 && vLong > 2
+      !isAirborne && uprightnessNow > 0.6 && handbrake > 0.2 && speed > 6 && vLong > 2
         ? s.frontSteerAngle * cfg.driftYawAssist * totalNormalLoad * handbrake * 0.9
         : 0;
 
@@ -678,15 +716,15 @@ export class VehiclePhysics {
       Math.sign(s.frontSteerAngle) === slipSign; // turning wheel into the slide
 
     const selfAlignTorque =
-      vLong > 4
-        ? -bodySlipRad * cfg.selfAligningStrength * cfg.yawInertia * (handbrake > 0.3 ? 0.15 : 1.0)
+      !isAirborne && vLong > 4
+        ? -bodySlipRad * cfg.selfAligningStrength * cfg.yawInertia * (handbrake > 0.3 ? 0.15 : 1.0) * wheelGroundScale
         : 0;
 
-    const counterTorque = isPlayerCountersteering
-      ? -s.yawRate * cfg.countersteerAssist * cfg.yawInertia * clamp(Math.abs(s.bodySlipAngleDeg) / 20, 0.3, 1.0)
+    const counterTorque = !isAirborne && isPlayerCountersteering
+      ? -s.yawRate * cfg.countersteerAssist * cfg.yawInertia * clamp(Math.abs(s.bodySlipAngleDeg) / 20, 0.3, 1.0) * wheelGroundScale
       : 0;
 
-    const lateralKill = (1 - dynamicBlend) * (-vLat * cfg.mass * 9.0);
+    const lateralKill = (1 - dynamicBlend) * (-vLat * cfg.mass * 9.0) * wheelGroundScale;
     const Fy = effectiveFy + lateralKill;
 
     const axWorld = (Fx * fwdX + Fy * rightX) / cfg.mass;
@@ -711,20 +749,24 @@ export class VehiclePhysics {
       s.vz -= newVLong * fwdZ;
     }
 
-    const yawDamping = lerp(
-      cfg.angularDampingBase,
-      cfg.angularDampingDrift,
-      s.isDrifting ? 0.65 : clamp(handbrake * 0.85, 0, 1)
-    );
+    const yawDamping = isAirborne
+      ? 0.28
+      : lerp(
+          cfg.angularDampingBase,
+          cfg.angularDampingDrift,
+          s.isDrifting ? 0.65 : clamp(handbrake * 0.85, 0, 1)
+        );
     const dynamicYawAccel =
-      (tauDynamic + driftKick + selfAlignTorque + counterTorque) / cfg.yawInertia -
+      (tauDynamic * wheelGroundScale + driftKick + selfAlignTorque + counterTorque) / cfg.yawInertia -
       s.yawRate * yawDamping;
     const dynamicYawRateNext = s.yawRate + dynamicYawAccel * dt;
-    const blendedYawRate = lerp(targetLowSpeedYaw, dynamicYawRateNext, dynamicBlend);
+    const blendedYawRate = isAirborne
+      ? dynamicYawRateNext
+      : lerp(targetLowSpeedYaw, dynamicYawRateNext, dynamicBlend);
 
     // Prevent excessive spin rates while keeping drifts lively
-    s.yawRate = clamp(blendedYawRate, -2.25, 2.25);
-    if (speed < 0.15 && Math.abs(s.yawRate) < 0.1) {
+    s.yawRate = clamp(blendedYawRate, -2.6, 2.6);
+    if (!isAirborne && speed < 0.15 && Math.abs(s.yawRate) < 0.1) {
       s.yawRate = 0;
     }
 
@@ -769,7 +811,8 @@ export class VehiclePhysics {
 
           const fwdHit = fwdX * hit.normalX + fwdZ * hit.normalZ;
           const rightHit = rightX * hit.normalX + rightZ * hit.normalZ;
-          const severity = clamp(impactSpeed / 26, 0, 1);
+          const isFrontalHit = Math.abs(fwdHit) > 0.65;
+          const severity = clamp(impactSpeed / 28, 0, 1);
 
           // Store world contact coordinates for directional spark/debris particles
           s.impactPosX = s.x - hit.normalX * cfg.colliderHalfWidth * 0.92;
@@ -777,71 +820,59 @@ export class VehiclePhysics {
           s.impactNormalX = hit.normalX;
           s.impactNormalZ = hit.normalZ;
 
-          if (impactSpeed > 1.2) {
-            const deflectTorque = -rightHit * Math.sign(vLong || 1) * clamp(impactSpeed * 0.085, 0, 1.45);
-            s.yawRate = clamp(s.yawRate * 0.42 + deflectTorque, -2.6, 2.6);
-            s.pitchVel += fwdHit * clamp(impactSpeed * 0.068, 0, 0.72);
-            s.rollVel += rightHit * clamp(impactSpeed * 0.095, 0, 0.95);
-            s.impactShake = Math.max(s.impactShake, clamp(severity * 1.15, 0.08, 1.0));
+          if (impactSpeed > 1.5) {
+            // Frontal/rear impacts compress pitch; lateral scrapes nudge yaw smoothly without sudden flips
+            const deflectTorque = -rightHit * Math.sign(vLong || 1) * clamp(impactSpeed * 0.055, 0, 1.15);
+            s.yawRate = clamp(s.yawRate * (isFrontalHit ? 0.55 : 0.62) + deflectTorque, -2.4, 2.4);
+            s.pitchVel += fwdHit * clamp(impactSpeed * (isFrontalHit ? 0.052 : 0.03), -0.65, 0.65);
+            s.rollVel += rightHit * clamp(impactSpeed * 0.068, -0.82, 0.82);
+            s.impactShake = Math.max(s.impactShake, clamp(severity * 0.95, 0.06, 0.95));
             s.impactSeverity = Math.max(s.impactSeverity, severity);
 
-            // Progressive damage accumulation (minor brushes stay light; severe crashes stack rapidly)
-            if (s.collisionCooldown <= 0 || impactSpeed > 10) {
+            // Progressive damage accumulation (minor brushes stay light; severe crashes stack realistically)
+            if (s.collisionCooldown <= 0 || impactSpeed > 12) {
               const dmgAdd =
-                impactSpeed > 28
-                  ? 100
-                  : impactSpeed > 3.2
-                  ? Math.pow(severity, 1.25) * 44 + (hit.source === 'obstacle' ? 8 : 0)
-                  : severity * 5;
+                impactSpeed > 34
+                  ? 85
+                  : impactSpeed > 4.2
+                  ? Math.pow(clamp((impactSpeed - 4.0) / 26, 0, 1), 1.3) * 34 + (hit.source === 'obstacle' ? 5 : 0)
+                  : severity * 2.5;
               s.damage = clamp(s.damage + dmgAdd, 0, 100);
-              s.damageStage =
-                s.damage >= 100
-                  ? 'destroyed'
-                  : s.damage >= 75
-                  ? 'critical'
-                  : s.damage >= 45
-                  ? 'severe'
-                  : s.damage >= 20
-                  ? 'moderate'
-                  : s.damage >= 5
-                  ? 'minor'
-                  : 'intact';
-              if (s.damage >= 100 && !s.isDestroyed) {
-                s.isDestroyed = true;
-                s.explosionTriggered = true;
-                s.bounceVelY = Math.max(s.bounceVelY, 2.8 + severity * 2.2);
-                s.impactShake = 1.0;
-              }
+              this.refreshDamageStage();
             }
 
-            // Temporary post-impact instability scales with impact severity
-            if (impactSpeed > 6) {
-              s.stabilityLossTimer = Math.max(s.stabilityLossTimer, clamp(severity * 0.72, 0.15, 0.75));
+            // Temporary post-impact instability only on substantial hits
+            if (impactSpeed > 8.5) {
+              s.stabilityLossTimer = Math.max(
+                s.stabilityLossTimer,
+                clamp(((impactSpeed - 7.5) / 24) * 0.62, 0.12, 0.62)
+              );
             }
 
-            // Multi-stage physically grounded rollover impulse (preserves angular momentum!)
+            // Physically grounded barrier/obstacle rollover check using vehicle Static Stability Factor
+            // Minor/moderate wall brushes keep wheels planted on asphalt!
             const lateralComponent = Math.abs(rightHit);
-            const effectiveRollSpeed = impactSpeed * (0.48 + 0.78 * lateralComponent);
-            const tipThreshold = 14.5;
-            if (effectiveRollSpeed > tipThreshold || (hit.source === 'obstacle' && impactSpeed > 20)) {
+            const ssf = clamp(cfg.trackWidth / Math.max(0.6, 2 * cfg.cgHeight), 0.72, 2.2);
+            const barrierTipThreshold = 16.5 + ssf * 5.0;
+            const effectiveRollSpeed = impactSpeed * (0.32 + 0.88 * lateralComponent);
+            if (
+              (effectiveRollSpeed > barrierTipThreshold && lateralComponent > 0.42 && impactSpeed > 16.0) ||
+              (hit.source === 'obstacle' && impactSpeed > 26.0 && lateralComponent > 0.30)
+            ) {
               const rollSign = rightHit >= 0 ? 1 : -1;
-              const excess = (effectiveRollSpeed - tipThreshold) / 11.5;
-              const rollImpulse = (3.4 + excess * 6.2) * (0.68 + 0.32 * lateralComponent);
-              s.rolloverVel += rollSign * clamp(rollImpulse, 0, 11.5);
-              s.pitchFlipVel += fwdHit * clamp(excess * 2.1, -2.6, 2.6);
-              s.bounceVelY = Math.max(s.bounceVelY, clamp(1.2 + excess * 2.4, 0, 4.4));
-            } else if (impactSpeed > 9 && lateralComponent > 0.35) {
-              const rollSign = rightHit >= 0 ? 1 : -1;
-              s.rolloverVel += rollSign * clamp(severity * 1.65, 0.3, 1.4);
-              s.bounceVelY = Math.max(s.bounceVelY, clamp(severity * 1.1, 0, 1.1));
+              const excess = (effectiveRollSpeed - barrierTipThreshold) / 10.5;
+              const rollImpulse = clamp(2.8 + excess * 4.4, 2.2, 8.6);
+              s.rolloverVel += rollSign * rollImpulse;
+              s.pitchFlipVel += fwdHit * clamp(excess * 1.1, -1.6, 1.6);
+              s.bounceVelY = Math.max(s.bounceVelY, clamp(0.9 + excess * 1.5, 0.4, 3.0));
             }
           }
 
-          s.lastCollisionForce = impactSpeed * cfg.mass * 0.1;
+          s.lastCollisionForce = impactSpeed * cfg.mass * 0.08;
           s.lastImpactSpeed = impactSpeed;
           s.lastImpactSource = hit.source === 'obstacle' ? 'obstacle' : 'barrier';
           s.activeCollision = true;
-          if (s.collisionCooldown <= 0 && impactSpeed > 1.5) {
+          if (s.collisionCooldown <= 0 && impactSpeed > 1.8) {
             s.collisionCount += 1;
             s.collisionCooldown = 0.35;
           }
@@ -849,29 +880,34 @@ export class VehiclePhysics {
       }
     }
 
-    // 6b. Multi-stage rollover & vertical road-bounce dynamics (NEVER sinks below road surface!)
+    // 6b. Gravity, airborne motion & ground-contact rebound (uses real cfg.gravity = 9.81 m/s²)
     if (s.bounceY > 0 || s.bounceVelY > 0) {
-      s.bounceVelY -= 19.5 * dt;
+      s.bounceVelY -= cfg.gravity * dt;
       s.bounceY += s.bounceVelY * dt;
       if (s.bounceY <= 0) {
+        const impactVel = Math.abs(s.bounceVelY);
         s.bounceY = 0;
-        if (s.bounceVelY < -1.8) {
-          const hitStr = clamp(Math.abs(s.bounceVelY) / 9.5, 0.15, 0.9);
-          s.impactShake = Math.max(s.impactShake, hitStr * 0.55);
-          s.impactSeverity = Math.max(s.impactSeverity, hitStr * 0.65);
-          s.lastImpactSpeed = Math.max(s.lastImpactSpeed, Math.abs(s.bounceVelY) * 1.8);
-          s.lastImpactSource = 'roof_scrape';
-          s.activeCollision = true;
-          s.impactPosX = s.x;
-          s.impactPosZ = s.z;
-          s.bounceVelY = -s.bounceVelY * 0.28;
-          // Damped chassis damage on heavy roof slams
-          if (hitStr > 0.35 && !s.isDestroyed) {
-            s.damage = clamp(s.damage + hitStr * 9, 0, 100);
-            if (s.damage >= 100) {
-              s.damageStage = 'destroyed';
-              s.isDestroyed = true;
-              s.explosionTriggered = true;
+        const landedUpright = Math.cos(s.rollAngle) > 0.65;
+        if (impactVel > 1.2) {
+          const hitStr = clamp(impactVel / 9.0, 0.10, 0.9);
+          // Compress suspension smoothly on landing instead of snapping
+          if (landedUpright) {
+            s.heaveVel -= clamp(impactVel * 0.42, 0.1, 1.8);
+            s.pitchVel += clamp((Math.random() - 0.5) * 0.08, -0.1, 0.1) + s.pitchFlipVel * 0.18;
+            s.rollVel += clamp(s.rolloverVel * 0.18, -0.9, 0.9);
+            s.bounceVelY = impactVel > 3.2 ? impactVel * 0.18 : 0;
+          } else {
+            s.impactShake = Math.max(s.impactShake, hitStr * 0.52);
+            s.impactSeverity = Math.max(s.impactSeverity, hitStr * 0.62);
+            s.lastImpactSpeed = Math.max(s.lastImpactSpeed, impactVel * 1.8);
+            s.lastImpactSource = 'roof_scrape';
+            s.activeCollision = true;
+            s.impactPosX = s.x;
+            s.impactPosZ = s.z;
+            s.bounceVelY = impactVel > 2.0 ? impactVel * 0.24 : 0;
+            if (hitStr > 0.40 && !s.isDestroyed) {
+              s.damage = clamp(s.damage + hitStr * 6.5, 0, 100);
+              this.refreshDamageStage();
             }
           }
         } else {
@@ -882,89 +918,95 @@ export class VehiclePhysics {
 
     if (Math.abs(s.rollAngle) > 0.001 || Math.abs(s.rolloverVel) > 0.001) {
       const prevTurns = Math.floor(Math.abs(s.rollAngle) / Math.PI);
-      // Gravity torque tends to settle car onto nearest flat face (upright 0/2π or inverted π)
+      const isGroundContact = s.bounceY < 0.06;
       const modAngle = ((s.rollAngle + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI;
       const absMod = Math.abs(modAngle);
       const signMod = modAngle >= 0 ? 1 : -1;
+
+      // Gravity torque acts primarily through ground contact; airborne vehicles preserve angular momentum!
       let rollGravityAccel = 0;
-      if (absMod < 0.78) {
-        // Upright stability basin
-        rollGravityAccel = -signMod * Math.sin(absMod) * 16.5;
-      } else if (absMod < Math.PI - 0.68) {
-        // Mid-roll tip acceleration over side shoulder
-        rollGravityAccel = signMod * Math.sin(absMod) * 13.0;
-      } else {
-        // Inverted roof stability basin
-        const fromRoof = modAngle > 0 ? Math.PI - modAngle : -Math.PI - modAngle;
-        rollGravityAccel = fromRoof * 12.0;
+      if (isGroundContact) {
+        if (absMod < 0.86) {
+          // Upright stability basin (wider so cars naturally settle back onto wheels)
+          rollGravityAccel = -signMod * Math.sin(absMod) * 14.5;
+        } else if (absMod < Math.PI - 0.62) {
+          // Mid-roll tip over side shoulder
+          rollGravityAccel = signMod * Math.sin(absMod) * 11.2;
+        } else {
+          // Inverted roof rest basin
+          const fromRoof = modAngle > 0 ? Math.PI - modAngle : -Math.PI - modAngle;
+          rollGravityAccel = fromRoof * 10.5;
+        }
       }
 
-      // Ground friction damps angular speed gradually so strong impacts can produce MULTIPLE barrel rolls!
-      const isGroundContact = s.bounceY < 0.05;
-      const rollDamp = isGroundContact ? 1.15 : 0.25;
+      const rollDamp = isGroundContact ? 1.65 : 0.14;
       s.rolloverVel += (rollGravityAccel - s.rolloverVel * rollDamp) * dt;
-      // Extra rotational drag only once slow enough to settle
       if (isGroundContact && Math.abs(s.rolloverVel) < 2.2) {
-        s.rolloverVel *= 1 - Math.min(1, dt * 1.4);
+        s.rolloverVel *= 1 - Math.min(1, dt * 1.9);
       }
       s.rollAngle += s.rolloverVel * dt;
 
-      // Track completed half-rolls and emit secondary road impact feedback
+      // Ground contact slams emit sparks and dissipate rotational energy realistically
       const nextTurns = Math.floor(Math.abs(s.rollAngle) / Math.PI);
-      if (nextTurns > prevTurns && Math.abs(s.rolloverVel) > 1.4) {
+      if (nextTurns > prevTurns && Math.abs(s.rolloverVel) > 1.3) {
         s.rollCount = nextTurns;
-        const slam = clamp(Math.abs(s.rolloverVel) / 10, 0.25, 0.88);
-        s.impactShake = Math.max(s.impactShake, slam * 0.48);
-        s.impactSeverity = Math.max(s.impactSeverity, slam * 0.55);
-        s.lastImpactSpeed = Math.abs(s.rolloverVel) * 2.4;
+        const slam = clamp(Math.abs(s.rolloverVel) / 10, 0.2, 0.82);
+        s.impactShake = Math.max(s.impactShake, slam * 0.44);
+        s.impactSeverity = Math.max(s.impactSeverity, slam * 0.50);
+        s.lastImpactSpeed = Math.abs(s.rolloverVel) * 2.1;
         s.lastImpactSource = 'roof_scrape';
         s.activeCollision = true;
         s.impactPosX = s.x;
         s.impactPosZ = s.z;
-        s.bounceVelY = Math.max(s.bounceVelY, slam * 1.65);
-        s.rolloverVel *= 0.72; // realistic rotational energy loss per ground slam
+        s.bounceVelY = Math.max(s.bounceVelY, slam * 1.35);
+        s.rolloverVel *= 0.68;
         s.vx *= 0.86;
         s.vz *= 0.86;
       }
 
-      // Settle cleanly onto nearest flat rest angle when kinetic energy is spent
-      const settleDist = Math.abs(modAngle) < 0.25 ? Math.abs(modAngle) : Math.abs(Math.PI - Math.abs(modAngle));
-      if (isGroundContact && settleDist < 0.03 && Math.abs(s.rolloverVel) < 0.14) {
+      // Settle smoothly onto nearest flat rest angle (upright 2πk or roof π + 2πk) once energy is spent
+      const settleDist = absMod < 0.30 ? absMod : Math.abs(Math.PI - absMod);
+      if (isGroundContact && settleDist < 0.035 && Math.abs(s.rolloverVel) < 0.16) {
         s.rollAngle = Math.round(s.rollAngle / Math.PI) * Math.PI;
         s.rolloverVel = 0;
       }
     }
 
-    // Damped pitch tumble spring back toward neutral
+    // Damped pitch tumble spring back toward neutral when grounded; preserve angular momentum airborne
     if (Math.abs(s.pitchFlipAngle) > 0.001 || Math.abs(s.pitchFlipVel) > 0.001) {
-      s.pitchFlipVel += (-s.pitchFlipAngle * 14.0 - s.pitchFlipVel * 3.8) * dt;
+      const pitchGrounded = s.bounceY < 0.08;
+      if (pitchGrounded) {
+        s.pitchFlipVel += (-s.pitchFlipAngle * 14.0 - s.pitchFlipVel * 4.2) * dt;
+      } else {
+        s.pitchFlipVel *= 1 - Math.min(1, dt * 0.22);
+      }
       s.pitchFlipAngle = clamp(s.pitchFlipAngle + s.pitchFlipVel * dt, -0.58, 0.58);
-      if (Math.abs(s.pitchFlipAngle) < 0.004 && Math.abs(s.pitchFlipVel) < 0.02) {
+      if (pitchGrounded && Math.abs(s.pitchFlipAngle) < 0.004 && Math.abs(s.pitchFlipVel) < 0.02) {
         s.pitchFlipAngle = 0;
         s.pitchFlipVel = 0;
       }
     }
 
-    // Detect settled overturned state so HUD can offer instant recovery (supports multi-turn angles!)
+    // Upright recovery rule: a vehicle that lands on its wheels recovers and keeps driving!
     const uprightness = Math.cos(s.rollAngle);
-    if (uprightness < 0.25 && speed < 8 && Math.abs(s.rolloverVel) < 1.2) {
+    if (uprightness < 0.25 && speed < 6.8 && Math.abs(s.rolloverVel) < 1.0 && s.bounceY < 0.08) {
       s.overturnedTimer += dt;
-      if (s.overturnedTimer > 0.45) {
+      if (s.overturnedTimer > 0.72) {
         s.isOverturned = true;
       }
-    } else if (uprightness > 0.7) {
+    } else if (uprightness > 0.65) {
       s.overturnedTimer = 0;
       s.isOverturned = false;
     }
 
     // Extra sliding friction + sparks when scraping on roof/side
-    if (uprightness < 0.35 && speed > 1.2) {
+    if (uprightness < 0.35 && s.bounceY < 0.08 && speed > 1.2) {
       s.vx *= 1 - Math.min(1, dt * 1.45);
       s.vz *= 1 - Math.min(1, dt * 1.45);
       s.activeCollision = true;
       s.lastImpactSource = 'roof_scrape';
       s.lastImpactSpeed = speed;
-      s.impactSeverity = Math.max(s.impactSeverity, 0.28);
+      s.impactSeverity = Math.max(s.impactSeverity, 0.26);
       s.impactPosX = s.x;
       s.impactPosZ = s.z;
     }
@@ -1030,8 +1072,9 @@ export class VehiclePhysics {
 
     for (let i = 0; i < 4; i++) {
       const w = s.wheels[i];
-      w.normalForce = loads[i];
-      w.loadFactor = loads[i] / staticLoads[i];
+      w.normalForce = isAirborne ? 0 : loads[i];
+      w.loadFactor = isAirborne ? 0 : loads[i] / staticLoads[i];
+      w.grounded = !isAirborne && uprightness > 0.42 && s.bounceY < 0.10 && loads[i] > totalWeight * 0.02;
 
       const cornerLift =
         s.heave +
@@ -1039,7 +1082,9 @@ export class VehiclePhysics {
         (w.isLeft
           ? Math.sin(s.roll) * (cfg.trackWidth * 0.5)
           : -Math.sin(s.roll) * (cfg.trackWidth * 0.5));
-      const targetComp = clamp(-cornerLift, -cfg.suspensionRestTravel, cfg.suspensionRestTravel);
+      const targetComp = isAirborne
+        ? -cfg.suspensionRestTravel * 0.75
+        : clamp(-cornerLift, -cfg.suspensionRestTravel, cfg.suspensionRestTravel);
       const compDiff = targetComp - w.compression;
       w.compressionVelocity = compDiff / Math.max(dt, 0.001);
       w.compression = targetComp;
@@ -1047,26 +1092,31 @@ export class VehiclePhysics {
       w.steerAngle = w.isFront ? s.frontSteerAngle : 0;
 
       const freeOmega = finalVLong / cfg.wheelRadius;
-      let targetOmega = freeOmega;
-      if (!w.isFront && handbrake > 0.15) {
-        targetOmega = lerp(freeOmega, 0, Math.min(1, handbrake * 1.25));
-      } else if (brake > 0.72 && speed > 4) {
-        targetOmega = freeOmega * lerp(1, 0.45, (brake - 0.72) / 0.28);
-      } else if (!w.isFront && throttle > 0.8 && s.gear === 1 && speed < 14) {
-        targetOmega = freeOmega + throttle * 14;
+      let targetOmega = w.grounded ? freeOmega : w.angularVelocity * (1 - Math.min(1, dt * 0.6));
+      if (w.grounded) {
+        if (!w.isFront && handbrake > 0.15) {
+          targetOmega = lerp(freeOmega, 0, Math.min(1, handbrake * 1.25));
+        } else if (brake > 0.72 && speed > 4) {
+          targetOmega = freeOmega * lerp(1, 0.45, (brake - 0.72) / 0.28);
+        } else if (!w.isFront && throttle > 0.8 && s.gear === 1 && speed < 14) {
+          targetOmega = freeOmega + throttle * 14;
+        }
       }
 
       w.angularVelocity = lerp(w.angularVelocity, targetOmega, Math.min(1, dt * 18));
       w.spinAngle -= w.angularVelocity * dt;
 
-      w.slipAngle = w.isFront ? slipFront : slipRear;
-      const wheelSkid =
-        !w.isFront && handbrake > 0.2 && speed > 2
-          ? clamp(0.62 + handbrake * 0.38, 0, 1)
-          : w.isFront
-          ? frontSlipRatio
-          : rearSlipRatio;
-      w.slipRatio = clamp(wheelSkid + (brake > 0.75 && speed > 5 ? 0.32 : 0), 0, 1);
+      w.slipAngle = w.grounded ? (w.isFront ? slipFront : slipRear) : 0;
+      const wheelSkid = !w.grounded
+        ? 0
+        : !w.isFront && handbrake > 0.2 && speed > 2
+        ? clamp(0.62 + handbrake * 0.38, 0, 1)
+        : w.isFront
+        ? frontSlipRatio
+        : rearSlipRatio;
+      w.slipRatio = w.grounded
+        ? clamp(wheelSkid + (brake > 0.75 && speed > 5 ? 0.32 : 0), 0, 1)
+        : 0;
     }
   }
 }

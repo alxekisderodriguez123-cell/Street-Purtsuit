@@ -1,3 +1,8 @@
+import {
+  evaluateObstacleAvoidance,
+  type AvoidanceDecision,
+  type ObstacleSnapshot,
+} from '../ai/ObstacleAvoidance';
 import type {
   OfficerWeaponState,
   PoliceAiState,
@@ -19,12 +24,17 @@ function wrapAngle(rad: number): number {
   return a;
 }
 
+const PERCEPTION_INTERVAL_SEC = 0.05; // 20 Hz perception keeps police smart & Android-friendly
+
 export interface PoliceAiUpdateContext {
   readonly dt: number;
   readonly policeState: VehiclePhysicsState;
   readonly policeDistAlong: number;
   readonly policeLatOffset: number;
+  readonly policeHalfWidth: number;
+  readonly policeHalfLength: number;
   readonly maxSpeedMs: number;
+  readonly targetId: string;
   readonly targetState: VehiclePhysicsState;
   readonly targetDistAlong: number;
   readonly targetLatOffset: number;
@@ -33,6 +43,7 @@ export interface PoliceAiUpdateContext {
   readonly tier: EscalationTierConfig;
   readonly difficultyMult: number;
   readonly flankSign: -1 | 1;
+  readonly obstacles: readonly ObstacleSnapshot[];
 }
 
 export interface PoliceAiStepResult {
@@ -43,9 +54,11 @@ export interface PoliceAiStepResult {
 }
 
 /**
- * Phase 11 Autonomous Police Vehicle AI + Tactical Officer Weapon State Machine.
+ * Autonomous Police Vehicle AI with predictive traffic, static obstacle, and unit-to-unit avoidance.
  * - Full State Machine: patrol -> detection -> pursuit -> interception -> aggressive_engagement -> recovery -> disengagement
  * - Distinct Tactical Roles: chase (tail & match), interceptor (overtake & cut-off), heavy (block & slam), support (flank & fire)
+ * - Strictly obeys obstacle avoidance against civilian traffic, fellow police units & static barriers
+ *   while permitting controlled interception against the assigned target when the path is clear.
  * - Smooth Officer Weapon Cycle: holding -> raising -> aiming -> firing -> recoil -> returning
  */
 export class PoliceAI {
@@ -56,9 +69,21 @@ export class PoliceAI {
 
   private smoothedSteer = 0;
   private activeLaneOffsetM = 0;
+  private targetLaneOffsetM = 0;
+  private laneHoldTimer = 0;
+  private perceptionTimer = 0;
+  private smoothedTargetSpeed = 0;
   private recoveryTimer = 0;
   private stuckTimer = 0;
   private detectionTimer = 0;
+  private readonly cachedAvoidance: AvoidanceDecision = {
+    recommendedLaneOffsetM: 0,
+    speedCapMs: 80,
+    riskLevel: 0,
+    blockedEscape: false,
+    immediateSteerBias: 0,
+    hasImmediateObstacle: false,
+  };
 
   // Weapon state timing
   private weaponStateTimer = 0;
@@ -70,6 +95,11 @@ export class PoliceAI {
   constructor(id: string, role: PoliceTacticalRole) {
     this.id = id;
     this.role = role;
+    let hash = 0;
+    for (let i = 0; i < id.length; i++) {
+      hash = (hash * 31 + id.charCodeAt(i)) | 0;
+    }
+    this.perceptionTimer = (Math.abs(hash) % 4) * 0.012;
   }
 
   public reset(role: PoliceTacticalRole): void {
@@ -78,12 +108,22 @@ export class PoliceAI {
     this.weaponState = 'holding';
     this.smoothedSteer = 0;
     this.activeLaneOffsetM = 0;
+    this.targetLaneOffsetM = 0;
+    this.laneHoldTimer = 0;
+    this.perceptionTimer = 0;
+    this.smoothedTargetSpeed = 0;
     this.recoveryTimer = 0;
     this.stuckTimer = 0;
     this.detectionTimer = 0;
     this.weaponStateTimer = 0;
     this.fireCooldown = 1.2 + Math.random() * 0.9;
     this.roundsLeftInBurst = 0;
+    this.cachedAvoidance.recommendedLaneOffsetM = 0;
+    this.cachedAvoidance.speedCapMs = 80;
+    this.cachedAvoidance.riskLevel = 0;
+    this.cachedAvoidance.blockedEscape = false;
+    this.cachedAvoidance.immediateSteerBias = 0;
+    this.cachedAvoidance.hasImmediateObstacle = false;
   }
 
   public step(ctx: PoliceAiUpdateContext): PoliceAiStepResult {
@@ -92,7 +132,10 @@ export class PoliceAI {
       policeState,
       policeDistAlong,
       policeLatOffset,
+      policeHalfWidth,
+      policeHalfLength,
       maxSpeedMs,
+      targetId,
       targetState,
       targetDistAlong,
       targetLatOffset,
@@ -100,6 +143,7 @@ export class PoliceAI {
       tier,
       difficultyMult,
       flankSign,
+      obstacles,
     } = ctx;
 
     const safeDt = Math.min(0.05, Math.max(0.001, dt));
@@ -107,10 +151,11 @@ export class PoliceAI {
     const dz = targetState.z - policeState.z;
     const distToTarget = Math.hypot(dx, dz);
     const alongDelta = targetDistAlong - policeDistAlong; // >0 means target competitor is ahead of police
-    const isDisabled = policeState.isDestroyed || policeState.isOverturned || Math.abs(policeState.rollAngle) > 0.78;
+    const uprightness = Math.cos(policeState.rollAngle);
+    const isDisabled = policeState.isDestroyed || policeState.isOverturned || uprightness < 0.45;
 
     const progress = track.getProgressInfo(policeState.x, policeState.z, ctx.trackHint);
-    const maxSafeLat = Math.max(2.6, progress.halfWidth - 2.2);
+    const maxSafeLat = Math.max(2.6, progress.halfWidth - policeHalfWidth - 1.25);
 
     // --- 1. AI Behavioral State Transitions ---
     if (isDisabled) {
@@ -131,15 +176,15 @@ export class PoliceAI {
     if (policeState.speed < 2.2 && !targetState.isDestroyed) {
       this.stuckTimer += safeDt;
       if (this.stuckTimer > 1.25) {
-        this.recoveryTimer = 0.85;
+        this.recoveryTimer = 0.80;
         this.stuckTimer = 0;
       }
     } else if (policeState.speed > 4.0) {
       this.stuckTimer = 0;
     }
 
-    if (policeState.activeCollision && policeState.impactSeverity > 0.42) {
-      this.recoveryTimer = Math.max(this.recoveryTimer, 0.45);
+    if (policeState.activeCollision && policeState.impactSeverity > 0.45) {
+      this.recoveryTimer = Math.max(this.recoveryTimer, 0.42);
     }
 
     if (this.recoveryTimer > 0) {
@@ -158,7 +203,6 @@ export class PoliceAI {
         this.aiState = 'pursuit';
       }
     } else {
-      // Engaged in active chase -> select between pursuit, interception & aggressive engagement
       if (distToTarget < 26 && Math.abs(alongDelta) < 18) {
         this.aiState = 'aggressive_engagement';
       } else if (
@@ -173,7 +217,7 @@ export class PoliceAI {
       }
     }
 
-    // --- 2. Vehicle Steering, Lane Strategy & Speed Control per State/Role ---
+    // --- 2. Vehicle Steering, Tactical Formation & Speed Control ---
     if (this.aiState === 'recovery') {
       const centerSteer = clamp(policeLatOffset * 0.25, -0.75, 0.75);
       this.outInput.steer = centerSteer;
@@ -189,63 +233,125 @@ export class PoliceAI {
       };
     }
 
-    let targetLaneLat = clamp(targetLatOffset, -maxSafeLat, maxSafeLat);
+    let tacticalLaneLat = clamp(targetLatOffset, -maxSafeLat, maxSafeLat);
     let desiredSpeedMs = maxSpeedMs * tier.paceFactor * difficultyMult;
 
     if (this.aiState === 'patrol') {
-      targetLaneLat = flankSign * maxSafeLat * 0.45;
+      tacticalLaneLat = flankSign * maxSafeLat * 0.45;
       desiredSpeedMs = 26;
     } else if (this.aiState === 'disengagement') {
-      targetLaneLat = flankSign * maxSafeLat * 0.5;
+      tacticalLaneLat = flankSign * maxSafeLat * 0.5;
       desiredSpeedMs = 14;
     } else if (this.role === 'heavy') {
-      // Heavy SUV drives aggressively into target's lane ahead or pins side-by-side
+      // Heavy SUV intercepts ahead/alongside while leaving room if traffic blocks
       if (alongDelta < -4) {
-        targetLaneLat = clamp(targetLatOffset, -maxSafeLat * 0.85, maxSafeLat * 0.85);
-        desiredSpeedMs = clamp(targetState.speed * 0.92, 22, maxSpeedMs * 0.96);
+        tacticalLaneLat = clamp(targetLatOffset + flankSign * 0.8, -maxSafeLat * 0.85, maxSafeLat * 0.85);
+        desiredSpeedMs = clamp(targetState.speed * 0.94, 20, maxSpeedMs * 0.96);
       } else {
-        targetLaneLat = clamp(targetLatOffset, -maxSafeLat * 0.9, maxSafeLat * 0.9);
-        desiredSpeedMs = maxSpeedMs * clamp(tier.paceFactor * difficultyMult * 1.04, 0.85, 1.05);
+        tacticalLaneLat = clamp(targetLatOffset + flankSign * 1.4, -maxSafeLat * 0.88, maxSafeLat * 0.88);
+        desiredSpeedMs = maxSpeedMs * clamp(tier.paceFactor * difficultyMult * 1.03, 0.84, 1.0);
       }
     } else if (this.role === 'interceptor') {
       if (this.aiState === 'interception' || alongDelta < 12) {
-        targetLaneLat = clamp(targetLatOffset + flankSign * 0.7, -maxSafeLat * 0.9, maxSafeLat * 0.9);
-        desiredSpeedMs = Math.min(maxSpeedMs, Math.max(targetState.speed + 9, maxSpeedMs * 0.96));
+        tacticalLaneLat = clamp(targetLatOffset + flankSign * 2.1, -maxSafeLat * 0.88, maxSafeLat * 0.88);
+        desiredSpeedMs = Math.min(maxSpeedMs, Math.max(targetState.speed + 8, maxSpeedMs * 0.94));
       } else {
-        targetLaneLat = clamp(targetLatOffset + flankSign * 2.6, -maxSafeLat * 0.88, maxSafeLat * 0.88);
+        tacticalLaneLat = clamp(targetLatOffset + flankSign * 3.1, -maxSafeLat * 0.88, maxSafeLat * 0.88);
         desiredSpeedMs = maxSpeedMs;
       }
     } else if (this.role === 'support') {
-      // Flank alongside passenger window for clear line of fire without blocking own driver
-      targetLaneLat = clamp(targetLatOffset - 3.2, -maxSafeLat * 0.88, maxSafeLat * 0.88);
-      if (Math.abs(alongDelta) < 10) {
-        desiredSpeedMs = clamp(targetState.speed + alongDelta * 1.2, 20, maxSpeedMs);
+      // Flank alongside passenger window for clear line of fire without piling into target
+      tacticalLaneLat = clamp(targetLatOffset - 3.6, -maxSafeLat * 0.88, maxSafeLat * 0.88);
+      if (Math.abs(alongDelta) < 12) {
+        desiredSpeedMs = clamp(targetState.speed + alongDelta * 1.1, 18, maxSpeedMs);
       } else {
-        desiredSpeedMs = maxSpeedMs * clamp(tier.paceFactor * difficultyMult, 0.85, 1.02);
+        desiredSpeedMs = maxSpeedMs * clamp(tier.paceFactor * difficultyMult, 0.84, 1.0);
       }
     } else {
-      // Primary 'chase' patrol: close rapidly and pressure rear/flank
+      // Primary 'chase' patrol: coordinated formation distance behind/flanking target
       if (this.aiState === 'aggressive_engagement') {
-        targetLaneLat = clamp(targetLatOffset + flankSign * (1.2 - tier.ramAggression * 0.8), -maxSafeLat * 0.88, maxSafeLat * 0.88);
-        desiredSpeedMs = Math.min(maxSpeedMs, Math.max(targetState.speed + 6, 30));
+        tacticalLaneLat = clamp(targetLatOffset + flankSign * (2.2 - tier.ramAggression * 0.9), -maxSafeLat * 0.88, maxSafeLat * 0.88);
+        desiredSpeedMs = Math.min(maxSpeedMs, Math.max(targetState.speed + 4.5, 28));
       } else {
-        targetLaneLat = clamp(targetLatOffset + flankSign * 1.4, -maxSafeLat * 0.85, maxSafeLat * 0.85);
-        desiredSpeedMs = maxSpeedMs * clamp(tier.paceFactor * difficultyMult * 1.02, 0.85, 1.04);
+        tacticalLaneLat = clamp(targetLatOffset + flankSign * 2.4, -maxSafeLat * 0.85, maxSafeLat * 0.85);
+        desiredSpeedMs = maxSpeedMs * clamp(tier.paceFactor * difficultyMult * 1.01, 0.84, 1.0);
       }
     }
 
-    // Rubber-free physical speed boost limiter: never exceed own vehicle maxForwardSpeedMs!
+    // Never exceed vehicle's real physical top speed
     desiredSpeedMs = clamp(desiredSpeedMs, 10, maxSpeedMs);
 
-    // Keep safely clear of track barriers
-    const safeTargetLat = clamp(targetLaneLat, -maxSafeLat * 0.9, maxSafeLat * 0.9);
-    this.activeLaneOffsetM += (safeTargetLat - this.activeLaneOffsetM) * Math.min(1, 3.8 * safeDt);
-    if (Math.abs(policeLatOffset) > maxSafeLat * 0.9) {
-      this.activeLaneOffsetM = -Math.sign(policeLatOffset) * 1.4;
+    // --- 2b. Predictive Traffic, Police-Unit & Static Obstacle Avoidance (20 Hz) ---
+    const speedMs = Math.max(0, policeState.speed);
+    this.perceptionTimer -= safeDt;
+    this.laneHoldTimer = Math.max(0, this.laneHoldTimer - safeDt);
+    if (this.perceptionTimer <= 0) {
+      this.perceptionTimer = PERCEPTION_INTERVAL_SEC;
+
+      // Controlled interception only permitted during close engagement with assigned target AND low external risk
+      const allowCloseTarget =
+        (this.aiState === 'aggressive_engagement' || this.aiState === 'interception') &&
+        (this.role === 'heavy' || this.role === 'interceptor') &&
+        distToTarget < 24 &&
+        this.cachedAvoidance.riskLevel < 0.55;
+
+      evaluateObstacleAvoidance(
+        {
+          selfId: this.id,
+          selfKind: 'police',
+          x: policeState.x,
+          z: policeState.z,
+          yaw: policeState.yaw,
+          vx: policeState.vx,
+          vz: policeState.vz,
+          speedMs,
+          distanceAlong: policeDistAlong,
+          lateralOffset: policeLatOffset,
+          halfWidth: policeHalfWidth,
+          halfLength: policeHalfLength,
+          maxSafeLat,
+          desiredLaneOffsetM: tacticalLaneLat,
+          currentLaneOffsetM: this.targetLaneOffsetM,
+          maxSpeedMs,
+          avoidanceStrength: 0.94, // Police aggression NEVER overrides basic traffic/unit collision avoidance
+          ignoreTargetId: targetId,
+          allowCloseTarget,
+          preferRightOnOncoming: true,
+          obstacles,
+          obstacleCount: obstacles.length,
+        },
+        this.cachedAvoidance
+      );
+
+      const recLane = this.cachedAvoidance.recommendedLaneOffsetM;
+      if (
+        this.cachedAvoidance.riskLevel > 0.50 ||
+        this.laneHoldTimer <= 0 ||
+        Math.abs(recLane - this.targetLaneOffsetM) > 1.4
+      ) {
+        const prev = this.targetLaneOffsetM;
+        this.targetLaneOffsetM = recLane;
+        if (Math.abs(recLane - prev) > 1.6 && this.cachedAvoidance.riskLevel > 0.25) {
+          this.laneHoldTimer = 0.45;
+        }
+      }
     }
 
-    const speedMs = Math.max(0, policeState.speed);
-    const lookaheadM = clamp(10 + speedMs * 0.30, 10, 26);
+    // Smooth rate-limited lane tracking (zero erratic weaving)
+    const avoidBoost = this.cachedAvoidance.riskLevel > 0.45 ? 1.4 : 1.0;
+    const rawLatStep = (this.targetLaneOffsetM - this.activeLaneOffsetM) * Math.min(1, 3.8 * avoidBoost * safeDt);
+    const maxLatStep = (this.cachedAvoidance.riskLevel > 0.55 ? 7.2 : 5.0) * safeDt;
+    this.activeLaneOffsetM += clamp(rawLatStep, -maxLatStep, maxLatStep);
+
+    if (Math.abs(policeLatOffset) > maxSafeLat * 0.94) {
+      this.activeLaneOffsetM = clamp(
+        policeLatOffset > 0 ? Math.min(this.activeLaneOffsetM, maxSafeLat * 0.45) : Math.max(this.activeLaneOffsetM, -maxSafeLat * 0.45),
+        -maxSafeLat * 0.65,
+        maxSafeLat * 0.65
+      );
+    }
+
+    const lookaheadM = clamp(10 + speedMs * 0.28, 10, 25);
     const aimPt = track.getPointAtDistance(policeDistAlong + lookaheadM);
     const targetX = aimPt.x + aimPt.nx * this.activeLaneOffsetM;
     const targetZ = aimPt.z + aimPt.nz * this.activeLaneOffsetM;
@@ -255,11 +361,14 @@ export class PoliceAI {
     const desiredYaw = Math.atan2(-toTargetX, -toTargetZ);
     const headingError = wrapAngle(desiredYaw - policeState.yaw);
 
-    const linearSteer = clamp(-headingError * 3.8, -1, 1);
-    const rawSteer = Math.sign(linearSteer) * Math.pow(Math.abs(linearSteer), 0.75);
-    this.smoothedSteer += (rawSteer - this.smoothedSteer) * Math.min(1, 11.0 * safeDt);
+    const steerBias = this.cachedAvoidance.immediateSteerBias * 0.55;
+    const linearSteer = clamp(-headingError * 3.8 + steerBias, -1, 1);
+    const rawSteer = Math.sign(linearSteer) * Math.pow(Math.abs(linearSteer), 0.76);
+    const targetSteer = this.smoothedSteer + (rawSteer - this.smoothedSteer) * Math.min(1, 10.0 * safeDt);
+    const maxSteerDelta = (this.cachedAvoidance.riskLevel > 0.6 ? 4.4 : 3.2) * safeDt;
+    this.smoothedSteer += clamp(targetSteer - this.smoothedSteer, -maxSteerDelta, maxSteerDelta);
 
-    // Predictive corner safety so police take bends smoothly without wiping out every turn
+    // Predictive corner safety so police take bends smoothly without wiping out
     let maxCurvAhead = 0;
     const scanDist = clamp(24 + speedMs * 1.25, 24, 115);
     for (let s = 1; s <= 5; s++) {
@@ -269,19 +378,28 @@ export class PoliceAI {
     }
     const cornerLimit =
       maxCurvAhead > 0.0013
-        ? Math.sqrt(9.6 / Math.max(0.0015, maxCurvAhead))
+        ? Math.sqrt(9.4 / Math.max(0.0015, maxCurvAhead))
         : maxSpeedMs;
 
-    const finalTargetSpeed = Math.min(desiredSpeedMs, cornerLimit);
-    const speedDiff = finalTargetSpeed - policeState.localForwardSpeed;
+    const rawFinalTarget = Math.min(desiredSpeedMs, cornerLimit, this.cachedAvoidance.speedCapMs);
+    if (this.smoothedTargetSpeed <= 1) {
+      this.smoothedTargetSpeed = rawFinalTarget;
+    } else {
+      const speedLambda = rawFinalTarget < this.smoothedTargetSpeed ? 11.0 : 6.0;
+      this.smoothedTargetSpeed +=
+        (rawFinalTarget - this.smoothedTargetSpeed) * Math.min(1, speedLambda * safeDt);
+    }
+
+    const speedDiff = this.smoothedTargetSpeed - policeState.localForwardSpeed;
     let throttle = 0;
     let brake = 0;
     if (speedDiff > 1.0) {
       throttle = clamp(speedDiff / 7.5, 0.36, 1.0);
     } else if (speedDiff > -1.0) {
-      throttle = 0.28;
+      throttle = this.cachedAvoidance.riskLevel > 0.5 ? 0.06 : 0.28;
     } else {
-      brake = clamp((-speedDiff - 0.5) / 8.0, 0.16, 0.94);
+      const hardBoost = this.cachedAvoidance.blockedEscape || this.cachedAvoidance.riskLevel > 0.7 ? 1.25 : 1.0;
+      brake = clamp(((-speedDiff - 0.45) / 7.8) * hardBoost, 0.16, 1.0);
     }
 
     if (Math.abs(policeState.bodySlipAngleDeg) > 17) {
@@ -301,7 +419,7 @@ export class PoliceAI {
       (this.aiState === 'pursuit' || this.aiState === 'interception' || this.aiState === 'aggressive_engagement') &&
       distToTarget < 64 &&
       distToTarget > 4.2 &&
-      Math.abs(policeState.rollAngle) < 0.32;
+      Math.abs(Math.sin(policeState.rollAngle)) < 0.32;
 
     const fireShotNow = this.updateWeaponMachine(safeDt, distToTarget, canEngageWeapon, tier);
 
